@@ -1,5 +1,5 @@
 import type { BlockOperation } from './block-controls';
-import { getBlockAnchor, getBlockTarget } from './block-targets';
+import { getBlockAnchor, getBlockTarget } from './block-targets.ts';
 
 const LIST = /^(UL|OL)$/;
 const BLOCK = '[data-block],li';

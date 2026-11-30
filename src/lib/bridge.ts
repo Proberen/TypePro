@@ -120,7 +120,7 @@ export async function saveAsset(
 export const resolveAsset = (path: string) =>
   command<string>("resolve_asset", { path });
 export async function openLink(url: string) {
-  if (!/^https?:\/\//i.test(url)) return;
+  if (!/^(?:https?:\/\/|mailto:[^\s<>]+$)/i.test(url)) return;
   if (native) await openUrl(url);
   else window.open(url, "_blank", "noopener,noreferrer");
 }

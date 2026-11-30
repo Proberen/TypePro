@@ -5,9 +5,10 @@ export interface AppearanceSettings {
   theme: "light" | "dark" | "system";
   accent: string;
   font: number;
+  width: "comfortable" | "full";
 }
 
-const DEFAULTS: AppearanceSettings = { theme: "light", accent: "#74ade5", font: 17 };
+const DEFAULTS: AppearanceSettings = { theme: "light", accent: "#74ade5", font: 17, width: "comfortable" };
 const STORAGE_KEY = "typepro.appearance.v1";
 const HEX = /^#[0-9a-f]{6}$/i;
 const SWATCHES = [["#74ade5", "浅蓝"], ["#79c4b2", "薄荷"], ["#b2a0e4", "紫藤"], ["#e8b28b", "杏色"], ["#dfa0ad", "玫瑰"], ["#9aa8ba", "石灰"]] as const;
@@ -17,6 +18,7 @@ function normalize(input: Partial<AppearanceSettings>): AppearanceSettings {
     theme: input.theme === "dark" || input.theme === "system" ? input.theme : "light",
     accent: typeof input.accent === "string" && HEX.test(input.accent) ? input.accent.toLowerCase() : DEFAULTS.accent,
     font: typeof input.font === "number" && Number.isFinite(input.font) ? Math.max(14, Math.min(22, Math.round(input.font))) : DEFAULTS.font,
+    width: input.width === "full" ? "full" : "comfortable",
   };
 }
 
@@ -58,6 +60,7 @@ export function useAppearance() {
     }
     const onAccent = contrast(settings.accent, "#153652") >= 4.5 ? "#153652" : contrast(settings.accent, "#ffffff") >= 4.5 ? "#ffffff" : "#000000";
     root.dataset.theme = resolvedTheme;
+    root.dataset.docWidth = settings.width;
     const variables = {
       "--accent": settings.accent,
       "--on-accent": onAccent,
@@ -65,6 +68,7 @@ export function useAppearance() {
       "--accent-wash": wash,
       "--accent-ring": mix(settings.accent, dark ? "#304054" : "#ffffff", 0.48),
       "--document-font": `${settings.font}px`,
+      "--document-max-width": settings.width === "full" ? "none" : "820px",
     };
     Object.entries(variables).forEach(([key, value]) => root.style.setProperty(key, value));
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch { /* Preferences remain usable when storage is unavailable. */ }
@@ -105,6 +109,7 @@ export default function ThemeSettings({ settings, onChange, onReset, onClose }: 
     <div className="tp-settings-preview"><pre><span className="tp-code-keyword">const</span>{" note = "}<span className="tp-code-string">'TypePro'</span>{";\nconsole."}<span className="tp-code-function">log</span>{"(note);\n"}<span className="tp-code-comment">// 让文字保持清晰</span></pre></div>
     <div className="tp-settings-divider" />
     <div className="tp-range-row"><label htmlFor={`${id}-font`}>正文字号</label><input id={`${id}-font`} type="range" min={14} max={22} value={settings.font} onChange={event => onChange({ font: Number(event.target.value) })} /><output htmlFor={`${id}-font`}>{settings.font}px</output></div>
+    <div className="tp-width-row"><span>正文宽度</span><div className="tp-segmented" role="group" aria-label="正文宽度">{([["comfortable", "适中"], ["full", "铺满"]] as const).map(([width, label]) => <button key={width} type="button" className={settings.width === width ? "tp-active" : ""} aria-pressed={settings.width === width} onClick={() => onChange({ width })}>{label}</button>)}</div></div>
     <footer className="tp-appearance-footer"><button className="tp-button tp-ghost" type="button" onClick={() => { setHex(DEFAULTS.accent.toUpperCase()); setInvalid(false); onReset(); }}>重置</button><button className="tp-button tp-primary" type="button" onClick={onClose}>完成</button></footer>
   </section>;
 }

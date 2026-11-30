@@ -50,7 +50,25 @@ test('HTML rendering strips script tags and inline event handlers', () => {
   assert.doesNotMatch(result, /onerror|<script>|href="javascript:/i);
 });
 
-import { changeSourceFormat, EDITOR_SHORTCUTS, headingSourceOffsets, isSourceCode, matchesEditorShortcut } from './commands.ts';
+import { changeSourceFormat, EDITOR_COMMANDS, EDITOR_SHORTCUTS, headingSourceOffsets, isSourceCode, matchesEditorShortcut } from './commands.ts';
+test('clean command snippets omit boilerplate filler and include all 5 GFM callouts', () => {
+  const code = EDITOR_COMMANDS.find(c => c.id === 'code');
+  const math = EDITOR_COMMANDS.find(c => c.id === 'math');
+  assert.equal(code.snippet, '```\n\n```\n');
+  assert.equal(math.snippet, '$$\n\n$$\n');
+  for (const subtype of ['NOTE', 'TIP', 'IMPORTANT', 'WARNING', 'CAUTION']) {
+    const cmd = EDITOR_COMMANDS.find(c => c.id === `callout-${subtype.toLowerCase()}`);
+    assert.ok(cmd && cmd.snippet.includes(`[!${subtype}]`), `missing callout ${subtype}`);
+  }
+  const lute = globalThis.Lute.New(); lute.SetSanitize(true); lute.SetVditorIR(true); lute.SetCallout(true);
+  const ir = lute.Md2VditorIRDOM('> [!NOTE] 说明\n> 正文\n').replace(/^(<blockquote[^>]*><p[^>]*><span[^>]*>\[!NOTE\] <\/span>)(?:✏️|💡|❗|⚠️|🚨)\s*/u, '$1');
+  const nextMd = lute.VditorIRDOM2Md(ir).replace(/^(\s*>\s*)\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i, '$1[!TIP]');
+  const switched = lute.Md2VditorIRDOM(nextMd);
+  assert.match(switched, /data-subtype="TIP"/);
+  assert.match(switched, /💡 说明/);
+  const cleanSwitched = switched.replace(/(<span[^>]*>\[!TIP\] <\/span>)(?:✏️|💡|❗|⚠️|🚨)\s*/u, '$1');
+  assert.match(lute.VditorIRDOM2Md(cleanSwitched), /^> \[!TIP\] 说明/);
+});
 test('source formatting uses selected text and toggles without destroying neighboring content', () => {
   const bold = changeSourceFormat('before hello after', 7, 12, 'bold');
   assert.equal(bold.text, 'before **hello** after');

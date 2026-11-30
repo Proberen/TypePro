@@ -10,15 +10,15 @@ export interface EditorCommand {
 
 const command = (id: string, label: string, category: string, symbol: string, syntax: string, snippet: string, inline = false): EditorCommand => ({ id, label, category, symbol, syntax, snippet, inline });
 export const EDITOR_COMMANDS: EditorCommand[] = [
-  command('paragraph', '正文', '基础', 'paragraph', '正文', '写下一段文字。\n'),
-  ...[1, 2, 3, 4, 5, 6].map(n => command(`h${n}`, `${['一', '二', '三', '四', '五', '六'][n - 1]}级标题`, '基础', `H${n}`, '#'.repeat(n), `${'#'.repeat(n)} 新标题\n`)),
-  command('bullet', '无序列表', '列表', 'list', '-', '- 列表项\n- 列表项\n'),
-  command('ordered', '有序列表', '列表', 'ordered', '1.', '1. 列表项\n2. 列表项\n'),
-  command('task', '任务列表', '列表', 'task', '- [ ]', '- [ ] 新任务\n'),
-  command('quote', '引用', '基础', 'quote', '>', '> 一段值得留住的话。\n'),
+  command('paragraph', '正文', '基础', 'paragraph', '正文', ''),
+  ...[1, 2, 3, 4, 5, 6].map(n => command(`h${n}`, `${['一', '二', '三', '四', '五', '六'][n - 1]}级标题`, '基础', `H${n}`, '#'.repeat(n), `${'#'.repeat(n)} `)),
+  command('bullet', '无序列表', '列表', 'list', '-', '- '),
+  command('ordered', '有序列表', '列表', 'ordered', '1.', '1. '),
+  command('task', '任务列表', '列表', 'task', '- [ ]', '- [ ] '),
+  command('quote', '引用', '基础', 'quote', '>', '> '),
   command('rule', '分隔线', '基础', 'rule', '---', '---\n'),
-  command('code', '代码块', '插入', 'code', '```', '```typescript\nconst message = "Hello, TypePro";\nconsole.log(message);\n```\n'),
-  command('table', '表格', '插入', 'table', '|', '| 标题 | 标题 |\n| --- | --- |\n| 内容 | 内容 |\n| 内容 | 内容 |\n'),
+  command('code', '代码块', '插入', 'code', '```', '```\n\n```\n'),
+  command('table', '表格', '插入', 'table', '|', '|  |  |\n| --- | --- |\n|  |  |\n'),
   command('link', '链接', '插入', 'link', '[ ]( )', '', true),
   command('image', '图片', '插入', 'image', '![ ]( )', '', true),
   command('bold', '粗体', '行内', 'B', '**', '**重点文字**', true),
@@ -28,13 +28,18 @@ export const EDITOR_COMMANDS: EditorCommand[] = [
   command('inlinecode', '行内代码', '行内', 'code', '`', '`code`', true),
   command('sub', '下标', '行内', 'sub', '~', '~下标~', true),
   command('sup', '上标', '行内', 'sup', '^', '^上标^', true),
-  command('math', '数学公式', '扩展', 'math', '$$', '$$\nE = mc^2\n$$\n'),
+  command('math', '数学公式', '扩展', 'math', '$$', '$$\n\n$$\n'),
   command('inlinemath', '行内公式', '扩展', 'math', '$', '$x^2 + y^2$', true),
   command('mermaid', 'Mermaid 图表', '扩展', 'graph', 'mermaid', '```mermaid\ngraph LR\n  A[记录] --> B[整理]\n  B --> C[回看]\n```\n'),
   command('footnote', '脚注', '扩展', '[1]', '[^1]', '带有脚注的文字。[^1]\n\n[^1]: 补充说明。\n'),
   command('toc', '目录', '扩展', 'outline', '[TOC]', '[TOC]\n'),
-  command('html', 'HTML', '扩展', 'code', '< >', '<details>\n<summary>展开内容</summary>\n\n补充内容。\n\n</details>\n'),
+  command('html', 'HTML', '扩展', 'code', '< >', '<details>\n<summary>详情</summary>\n\n\n</details>\n'),
   command('frontmatter', '文档属性', '扩展', 'file', '---', '---\ntitle: 新文档\ntags: [笔记]\n---\n'),
+  command('callout-note', '提示块 · 说明', '扩展', 'quote', '[!NOTE]', '> [!NOTE] 说明\n> \n'),
+  command('callout-tip', '提示块 · 技巧', '扩展', 'quote', '[!TIP]', '> [!TIP] 技巧\n> \n'),
+  command('callout-important', '提示块 · 重要', '扩展', 'quote', '[!IMPORTANT]', '> [!IMPORTANT] 重要\n> \n'),
+  command('callout-warning', '提示块 · 注意', '扩展', 'quote', '[!WARNING]', '> [!WARNING] 注意\n> \n'),
+  command('callout-caution', '提示块 · 警示', '扩展', 'quote', '[!CAUTION]', '> [!CAUTION] 警示\n> \n'),
   command('escape', '转义字符', '行内', 'escape', '\\', '\\*原样显示的星号\\*', true),
   command('break', '换行', '基础', 'break', '␠␠↵', '  \n', true),
 ];
@@ -56,6 +61,8 @@ export const EDITOR_SHORTCUTS: EditorShortcut[] = [
   shortcut('quote', '引用', '段落', 'Mod+Alt+KeyQ', '⌘ ⌥ Q'),
   shortcut('ordered', '有序列表', '段落', 'Mod+Alt+KeyO', '⌘ ⌥ O'),
   shortcut('bullet', '无序列表', '段落', 'Mod+Alt+KeyU', '⌘ ⌥ U'),
+  shortcut('find', '页内查找', '编辑', 'Mod+KeyF', '⌘ F'),
+  shortcut('replace', '查找与替换', '编辑', 'Mod+Alt+KeyF', '⌘ ⌥ F'),
 ];
 export function matchesEditorShortcut(event: Pick<KeyboardEvent, 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>, binding: string) {
   const parts = binding.split('+');

@@ -1,3 +1,11 @@
+export const PAIR_MARKERS: Record<string, [string, string]> = {
+  '*': ['*', '*'],
+  '`': ['`', '`'],
+  '~': ['~~', '~~'],
+  '=': ['==', '=='],
+  '$': ['$', '$'],
+};
+
 export function tableMarkdown(rows: number, columns: number) {
   if (!Number.isInteger(rows) || !Number.isInteger(columns) || rows < 1 || rows > 100 || columns < 1 || columns > 30) throw new Error('行数为 1–100，列数为 1–30');
   const row = '| ' + Array(columns).fill(' ').join(' | ') + ' |\n';
@@ -63,17 +71,225 @@ export function applySelectedTextStyle(root: HTMLElement, range: Range, style: s
     const end = node === range.endContainer ? range.endOffset : node.length;
     if (end > start) segments.push({ node, start, end });
   }
-  function marker(text: string) {
-    const span = document.createElement('span'); span.dataset.type = 'html-inline'; span.className = 'vditor-ir__node';
-    const code = document.createElement('code'); code.className = 'vditor-ir__marker'; code.textContent = text; span.append(code); return span;
-  }
   for (const { node, start, end } of segments.reverse()) {
     const segment = document.createRange(); segment.setStart(node, start); segment.setEnd(node, end);
     const content = segment.extractContents();
-    const fragment = document.createDocumentFragment(); fragment.append(marker(`<span style="${safe.replace(/"/g, '&quot;')}">`), content, marker('</span>'));
+    const fragment = document.createDocumentFragment(); fragment.append(createHtmlInlineMarker(root.ownerDocument, `<span style="${safe.replace(/"/g, '&quot;')}">`), content, createHtmlInlineMarker(root.ownerDocument, '</span>'));
     segment.insertNode(fragment);
   }
   return segments.length > 0;
+}
+
+function parseStyleMap(raw: string): Record<string, string> {
+  const safe = safeTextStyle(raw);
+  const map: Record<string, string> = {};
+  if (!safe) return map;
+  for (const decl of safe.split(';')) {
+    const colon = decl.indexOf(':');
+    if (colon < 0) continue;
+    const key = decl.slice(0, colon).trim().toLowerCase();
+    const val = decl.slice(colon + 1).trim();
+    if (key && val) map[key] = val;
+  }
+  return map;
+}
+
+function serializeStyleMap(map: Record<string, string>): string {
+  return Object.entries(map)
+    .filter(([, v]) => Boolean(v))
+    .map(([k, v]) => `${k}:${v}`)
+    .join(';');
+}
+
+function createHtmlInlineMarker(doc: Document, text: string): HTMLElement {
+  const span = doc.createElement('span');
+  span.dataset.type = 'html-inline';
+  span.className = 'vditor-ir__node';
+  const code = doc.createElement('code');
+  code.className = 'vditor-ir__marker';
+  code.textContent = text;
+  span.append(code);
+  return span;
+}
+
+function findMatchingEndMarker(start: HTMLElement): HTMLElement | null {
+  let sibling: Node | null = start.nextSibling;
+  let depth = 0;
+  while (sibling) {
+    if (sibling instanceof HTMLElement && sibling.dataset.type === 'html-inline') {
+      const marker = sibling.textContent || '';
+      if (/^<span(?:\s|>)/i.test(marker)) depth++;
+      if (/^<\/span\s*>$/i.test(marker)) {
+        if (!depth) return sibling;
+        depth--;
+      }
+    }
+    sibling = sibling.nextSibling;
+  }
+  return null;
+}
+
+function hasMeaningfulContent(fragment: DocumentFragment): boolean {
+  return Boolean(fragment.textContent) || Boolean(fragment.querySelector('img,br,input'));
+}
+
+function wrapWithStyleMarkers(doc: Document, style: string, content: DocumentFragment): DocumentFragment {
+  const frag = doc.createDocumentFragment();
+  if (!style) {
+    frag.append(content);
+    return frag;
+  }
+  frag.append(
+    createHtmlInlineMarker(doc, `<span style="${style.replace(/"/g, '&quot;')}">`),
+    content,
+    createHtmlInlineMarker(doc, '</span>'),
+  );
+  return frag;
+}
+
+export function clearSelectedTextStyle(
+  root: HTMLElement,
+  range: Range,
+  property?: 'color' | 'font-family',
+): boolean {
+  if (range.collapsed || !root.contains(range.commonAncestorContainer)) return false;
+
+  root.querySelectorAll<HTMLElement>('.note-inline-style').forEach(span => {
+    span.replaceWith(...span.childNodes);
+  });
+
+  const doc = root.ownerDocument;
+  const starts = [...root.querySelectorAll<HTMLElement>('[data-type="html-inline"]')].reverse();
+  let changed = false;
+
+  for (const start of starts) {
+    const raw = start.textContent || '';
+    const match = raw.match(/^<span\s+style=(?:"([^"]*)"|'([^']*)')\s*>$/i);
+    if (!match) continue;
+    const styleMap = parseStyleMap(match[1] || match[2] || '');
+    const originalStyle = serializeStyleMap(styleMap);
+    if (!originalStyle) continue;
+    if (property && !(property in styleMap)) continue;
+
+    const end = findMatchingEndMarker(start);
+    if (!end || start.parentNode !== end.parentNode) continue;
+
+    const spanRange = doc.createRange();
+    spanRange.setStartAfter(start);
+    spanRange.setEndBefore(end);
+
+    if (
+      range.compareBoundaryPoints(Range.END_TO_START, spanRange) >= 0 ||
+      range.compareBoundaryPoints(Range.START_TO_END, spanRange) <= 0
+    ) {
+      continue;
+    }
+
+    const remainingMap = { ...styleMap };
+    if (property) delete remainingMap[property];
+    else {
+      delete remainingMap.color;
+      delete remainingMap['font-family'];
+    }
+    const remainingStyle = serializeStyleMap(remainingMap);
+
+    const beforeRange = doc.createRange();
+    beforeRange.setStart(spanRange.startContainer, spanRange.startOffset);
+    if (range.compareBoundaryPoints(Range.START_TO_START, spanRange) > 0) {
+      beforeRange.setEnd(range.startContainer, range.startOffset);
+    } else {
+      beforeRange.setEnd(spanRange.startContainer, spanRange.startOffset);
+    }
+
+    const afterRange = doc.createRange();
+    if (range.compareBoundaryPoints(Range.END_TO_END, spanRange) < 0) {
+      afterRange.setStart(range.endContainer, range.endOffset);
+    } else {
+      afterRange.setStart(spanRange.endContainer, spanRange.endOffset);
+    }
+    afterRange.setEnd(spanRange.endContainer, spanRange.endOffset);
+
+    const afterFrag = afterRange.extractContents();
+    const middleRange = doc.createRange();
+    middleRange.setStart(beforeRange.endContainer, beforeRange.endOffset);
+    middleRange.setEnd(spanRange.endContainer, spanRange.endOffset);
+    const middleFrag = middleRange.extractContents();
+    const beforeFrag = beforeRange.extractContents();
+
+    const replacement = doc.createDocumentFragment();
+    if (hasMeaningfulContent(beforeFrag)) {
+      replacement.append(wrapWithStyleMarkers(doc, originalStyle, beforeFrag));
+    }
+    if (hasMeaningfulContent(middleFrag)) {
+      replacement.append(wrapWithStyleMarkers(doc, remainingStyle, middleFrag));
+    }
+    if (hasMeaningfulContent(afterFrag)) {
+      replacement.append(wrapWithStyleMarkers(doc, originalStyle, afterFrag));
+    }
+
+    start.before(replacement);
+    start.remove();
+    end.remove();
+    changed = true;
+  }
+
+  return changed;
+}
+
+export function inspectSelectionStyle(
+  root: HTMLElement,
+  node: Node | null,
+): { fontFamily: string; color: string; heading: string } {
+  const empty = { fontFamily: '', color: '', heading: 'paragraph' };
+  if (!node || !root.contains(node)) return empty;
+
+  const el = node.nodeType === 1 ? (node as HTMLElement) : node.parentElement;
+  const headingEl = el?.closest('h1,h2,h3,h4,h5,h6');
+  const heading = headingEl && root.contains(headingEl) ? headingEl.tagName.toLowerCase() : 'paragraph';
+
+  let fontFamily = '';
+  let color = '';
+
+  let cur: HTMLElement | null = el;
+  while (cur && root.contains(cur)) {
+    if (cur.classList.contains('note-inline-style')) {
+      const map = parseStyleMap(cur.getAttribute('style') || '');
+      if (!color && map.color) color = map.color;
+      if (!fontFamily && map['font-family']) fontFamily = map['font-family'].replace(/^['"]|['"]$/g, '').trim();
+    }
+    if (cur === root) break;
+    cur = cur.parentElement;
+  }
+
+  // Also check enclosing [data-type="html-inline"] markers in the same block
+  let child: Node | null = node;
+  while (child && child.parentNode && child.parentNode !== root) {
+    let prev: Node | null = child.previousSibling;
+    let depth = 0;
+    while (prev) {
+      if (prev instanceof HTMLElement && prev.dataset.type === 'html-inline') {
+        const marker = prev.textContent || '';
+        if (/^<\/span\s*>$/i.test(marker)) {
+          depth++;
+        } else {
+          const match = marker.match(/^<span\s+style=(?:"([^"]*)"|'([^']*)')\s*>$/i);
+          if (match) {
+            if (depth === 0) {
+              const map = parseStyleMap(match[1] || match[2] || '');
+              if (!color && map.color) color = map.color;
+              if (!fontFamily && map['font-family']) fontFamily = map['font-family'].replace(/^['"]|['"]$/g, '').trim();
+            } else {
+              depth--;
+            }
+          }
+        }
+      }
+      prev = prev.previousSibling;
+    }
+    child = child.parentNode;
+  }
+
+  return { fontFamily, color, heading };
 }
 
 interface MarkdownEngine { HTML2Md: (html: string) => string; VditorIRDOM2Md: (html: string) => string }

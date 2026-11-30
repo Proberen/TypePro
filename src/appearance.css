@@ -194,3 +194,28 @@
   .tp-about-footer { margin: 22px -20px 0; padding: 14px 20px; }
 }
 @media (hover: none) { .tp-book-menu { opacity: 1; } }
+
+/* 正文宽度切换与首页正文检索命中列表 */
+.tp-width-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; margin-top: 12px; }
+.tp-width-row > span { color: var(--body-text); }
+.tp-segmented { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--hover); gap: 2px; }
+.tp-segmented button { min-height: 26px; padding: 0 12px; border-radius: 6px; font-size: 12px; color: var(--muted); transition: background-color .15s, color .15s; }
+.tp-segmented button:hover { color: var(--text); }
+.tp-segmented button.tp-active { background: var(--panel); color: var(--text); font-weight: 550; box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
+
+.tp-search-hits { margin-top: 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); overflow: hidden; }
+.tp-search-hit { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); }
+.tp-search-hit:last-child { border-bottom: 0; }
+.tp-search-hit:hover { background: var(--accent-wash); }
+.tp-search-hit > svg:first-child { color: var(--accent-text); width: 16px; height: 16px; flex: none; }
+.tp-search-hit > svg:last-child { color: var(--muted); width: 15px; height: 15px; flex: none; }
+.tp-search-hit-body { min-width: 0; flex: 1; }
+.tp-search-hit-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.tp-search-hit-title strong { font-size: 13px; font-weight: 580; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tp-search-hit-title span { font-size: 11px; color: var(--muted); flex: none; }
+.tp-search-hit-snippet { margin-top: 3px; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 700px) {
+  .tp-search-hit { padding: 10px 12px; }
+  .tp-search-hit-title { flex-direction: column; gap: 2px; }
+}

@@ -1,4 +1,5 @@
 import { clearListMarkers, decorateLists, listIndent, listKind, setListIndent } from './list-markdown.js';
+import { createIMEGuard } from './ime-guard.ts';
 
 const LIST = /^(UL|OL)$/;
 const EXCLUDED = '.cm-editor,[data-render],.vditor-ir__preview,[data-type="code-block"],[data-type="math-block"],[data-type="html-block"],table,pre:not(.vditor-reset),code';
@@ -51,12 +52,15 @@ function renumber(list) {
   if (!list?.isConnected || !LIST.test(list.tagName)) return;
   const ordered = list.tagName === 'OL', start = startOf(list);
   list.dataset.marker = ordered ? `${start}.` : list.dataset.marker || '-';
-  [...list.children].filter(child => child.tagName === 'LI').forEach((item, index) => { item.dataset.marker = ordered ? `${start + index}.` : list.dataset.marker; });
+  [...list.children].filter(child => child.tagName === 'LI').forEach((item, index) => {
+    item.dataset.marker = ordered ? `${start + index}.` : (item.classList.contains('vditor-task') ? '*' : list.dataset.marker);
+  });
 }
 function newList(doc, kind, start = 1) {
-  const list = doc.createElement(kind === 'bullet' ? 'ul' : 'ol');
-  list.dataset.block = '0'; list.dataset.tight = 'true'; list.dataset.marker = kind === 'bullet' ? '-' : `${start}.`;
-  if (kind !== 'bullet') list.setAttribute('start', String(start));
+  const bullet = kind === 'bullet' || kind === 'task';
+  const list = doc.createElement(bullet ? 'ul' : 'ol');
+  list.dataset.block = '0'; list.dataset.tight = 'true'; list.dataset.marker = bullet ? '-' : `${start}.`;
+  if (!bullet) list.setAttribute('start', String(start));
   if (kind === 'alpha') list.setAttribute('type', 'a');
   return list;
 }
@@ -178,6 +182,8 @@ function prefixKind(text) {
   if (text === '-') return { kind: 'bullet', start: 1 };
   if (text === 'a.') return { kind: 'alpha', start: 1 };
   if (/^[1-9]\d{0,8}\.$/.test(text)) return { kind: 'decimal', start: Number(text.slice(0, -1)) };
+  if (text === '[ ]' || text === '- [ ]') return { kind: 'task', checked: false, start: 1 };
+  if (text === '[x]' || text === '[X]' || text === '- [x]' || text === '- [X]') return { kind: 'task', checked: true, start: 1 };
   return null;
 }
 function context(field) {
@@ -205,17 +211,32 @@ function convertPrefix(field, state) {
   return () => {
     leading.deleteContents(); current.removeAttribute(EXIT);
     const list = newList(field.ownerDocument, prefix.kind, prefix.start);
+    let targetItem;
     if (item && (current === item || [...item.children].find(child => child.tagName === 'P') === current)) {
       clearListMarkers(item);
-      item.classList.remove('vditor-task');
+      item.classList.remove('vditor-task', 'vditor-task--done');
       [...item.querySelectorAll('input[type="checkbox"]')].filter(input => input.closest('li') === item).forEach(input => input.remove());
       replaceItem(item, list); list.append(item);
+      targetItem = item;
     } else {
       const next = field.ownerDocument.createElement('li');
       const indent = listIndent(current); setListIndent(current, 0);
       current.replaceWith(list); next.append(current); list.append(next); setListIndent(next, indent);
+      targetItem = next;
     }
-    renumber(list); focusStart(field, ensureParagraph(list.firstElementChild)); return true;
+    if (prefix.kind === 'task') {
+      targetItem.classList.add('vditor-task');
+      if (prefix.checked) targetItem.classList.add('vditor-task--done');
+      targetItem.dataset.marker = '*';
+      const checkbox = field.ownerDocument.createElement('input');
+      checkbox.type = 'checkbox';
+      if (prefix.checked) {
+        checkbox.checked = true;
+        checkbox.setAttribute('checked', 'checked');
+      }
+      targetItem.prepend(checkbox);
+    }
+    renumber(list); focusStart(field, ensureParagraph(targetItem)); return true;
   };
 }
 function actionFor(field, state, key, shift) {
@@ -250,6 +271,7 @@ function actionFor(field, state, key, shift) {
 
 /** Intercept only list structure changes before Vditor's default keyboard normalization. */
 export function installListEditing({ field, transact }) {
+  const imeGuard = createIMEGuard();
   function handle(event, key, shift = false) {
     if (event.defaultPrevented || event.isComposing) return;
     // Restore native-normalized list groups before capturing their caret and item.
@@ -261,11 +283,18 @@ export function installListEditing({ field, transact }) {
     event.preventDefault(); event.stopImmediatePropagation();
     transact(action);
   }
+  function onCompositionStart() { imeGuard.onCompositionStart(); }
+  function onCompositionEnd(event) { imeGuard.onCompositionEnd(event?.timeStamp); }
+  function onKeyUp(event) { imeGuard.onKeyUp(event); }
+  function onPointerDown() { imeGuard.onPointerDown(); }
+  function onBlur() { imeGuard.onBlur(); }
   function keydown(event) {
+    if (imeGuard.handleKeyDown(event) !== 'allow') return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (['Enter', 'Backspace', 'Tab'].includes(event.key)) handle(event, event.key, event.shiftKey);
   }
   function beforeinput(event) {
+    if (imeGuard.shouldSuppressBeforeInput(event)) return;
     if (event.inputType === 'insertText' && event.data === ' ') handle(event, ' ');
     else if (event.inputType === 'insertParagraph') handle(event, 'Enter');
     else if (event.inputType === 'deleteContentBackward') handle(event, 'Backspace');
@@ -274,7 +303,20 @@ export function installListEditing({ field, transact }) {
       current?.removeAttribute(EXIT);
     }
   }
+  field.addEventListener('compositionstart', onCompositionStart, true);
+  field.addEventListener('compositionend', onCompositionEnd, true);
+  field.addEventListener('keyup', onKeyUp, true);
+  field.addEventListener('pointerdown', onPointerDown, true);
+  field.addEventListener('blur', onBlur, true);
   field.addEventListener('keydown', keydown, true);
   field.addEventListener('beforeinput', beforeinput, true);
-  return () => { field.removeEventListener('keydown', keydown, true); field.removeEventListener('beforeinput', beforeinput, true); };
+  return () => {
+    field.removeEventListener('compositionstart', onCompositionStart, true);
+    field.removeEventListener('compositionend', onCompositionEnd, true);
+    field.removeEventListener('keyup', onKeyUp, true);
+    field.removeEventListener('pointerdown', onPointerDown, true);
+    field.removeEventListener('blur', onBlur, true);
+    field.removeEventListener('keydown', keydown, true);
+    field.removeEventListener('beforeinput', beforeinput, true);
+  };
 }

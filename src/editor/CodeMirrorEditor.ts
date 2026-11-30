@@ -1,5 +1,5 @@
 import { Compartment, Transaction, type Extension } from '@codemirror/state';
-import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, lineNumbers } from '@codemirror/view';
+import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, lineNumbers, placeholder as placeholderExtension } from '@codemirror/view';
 import { redo, undo } from '@codemirror/commands';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
@@ -10,6 +10,9 @@ export interface CodeEditorOptions {
   value: string;
   language: string;
   ariaLabel?: string;
+  lineWrapping?: boolean;
+  placeholder?: string;
+  onScroll?: () => void;
   onChange?: (value: string) => void;
   onFormatError?: (message: string) => void;
   onFormatStateChange?: (pending: boolean) => void;
@@ -22,6 +25,13 @@ export interface CodeEditorHandle {
   format(): Promise<boolean>;
   undo(): boolean;
   redo(): boolean;
+  getScrollRatio(): number;
+  setScrollRatio(ratio: number): void;
+  selectRange(from: number, to: number, scrollIntoView?: boolean): void;
+  replaceRange(from: number, to: number, insert: string, selectInserted?: boolean): void;
+  getSelection(): string;
+  getSelectionRange(): { from: number; to: number };
+  insertText(text: string): void;
   destroy(): void;
 }
 
@@ -88,7 +98,7 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
   let syncing = false;
   let formatting = false;
   const setFormatting = (pending: boolean) => { formatting = pending; options.onFormatStateChange?.(pending); };
-  const extensions: Extension = [
+  const extensions: Extension[] = [
     languageSlot.of(languageExtension),
     lineNumbers(), highlightActiveLineGutter(), drawSelection(), highlightActiveLine(),
     syntaxHighlighting(highlight),
@@ -104,7 +114,11 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
       if (!syncing) options.onChange?.(update.state.doc.toString());
     }),
   ];
+  if (options.lineWrapping) extensions.push(EditorView.lineWrapping);
+  if (options.placeholder) extensions.push(placeholderExtension(options.placeholder));
   const view = new EditorView({ parent: host, state: createCodeEditorState(options.value, extensions) });
+  const scrollHandler = options.onScroll ? () => options.onScroll?.() : null;
+  if (scrollHandler) view.scrollDOM.addEventListener('scroll', scrollHandler, { passive: true });
   async function updateLanguage() {
     const request = ++languageRequest;
     try {
@@ -150,7 +164,60 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
     },
     undo: () => !disposed && undo(view),
     redo: () => !disposed && redo(view),
-    destroy() { if (disposed) return; disposed = true; formatRequest++; languageRequest++; view.destroy(); },
+    getScrollRatio() {
+      if (disposed) return 0;
+      const max = view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight;
+      return max > 0 ? Math.max(0, Math.min(1, view.scrollDOM.scrollTop / max)) : 0;
+    },
+    setScrollRatio(ratio) {
+      if (disposed) return;
+      const max = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight);
+      view.scrollDOM.scrollTop = Math.max(0, Math.min(1, ratio)) * max;
+    },
+    selectRange(from, to, scrollIntoView = true) {
+      if (disposed) return;
+      const len = view.state.doc.length;
+      const anchor = Math.max(0, Math.min(len, from));
+      const head = Math.max(0, Math.min(len, to));
+      view.dispatch({
+        selection: { anchor, head },
+        effects: scrollIntoView ? EditorView.scrollIntoView(anchor, { y: 'center' }) : undefined,
+      });
+    },
+    replaceRange(from, to, insert, selectInserted = false) {
+      if (disposed) return;
+      const len = view.state.doc.length;
+      const safeFrom = Math.max(0, Math.min(len, from));
+      const safeTo = Math.max(safeFrom, Math.min(len, to));
+      view.dispatch({
+        changes: { from: safeFrom, to: safeTo, insert },
+        selection: selectInserted ? { anchor: safeFrom, head: safeFrom + insert.length } : { anchor: safeFrom + insert.length },
+      });
+    },
+    getSelection() {
+      if (disposed) return '';
+      const { from, to } = view.state.selection.main;
+      return view.state.sliceDoc(from, to);
+    },
+    getSelectionRange() {
+      if (disposed) return { from: 0, to: 0 };
+      const { from, to } = view.state.selection.main;
+      return { from, to };
+    },
+    insertText(text) {
+      if (disposed) return;
+      const { from, to } = view.state.selection.main;
+      view.dispatch({
+        changes: { from, to, insert: text },
+        selection: { anchor: from + text.length },
+      });
+    },
+    destroy() {
+      if (disposed) return;
+      disposed = true; formatRequest++; languageRequest++;
+      if (scrollHandler) view.scrollDOM.removeEventListener('scroll', scrollHandler);
+      view.destroy();
+    },
   };
   void updateLanguage();
   return handle;

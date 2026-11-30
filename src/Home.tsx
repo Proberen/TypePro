@@ -1,7 +1,9 @@
 import { useRef, useState, type ReactNode } from "react";
 import { ArrowDownUp, CheckCircle2, ChevronRight, FileText, GitBranch, MoreHorizontal, Notebook, Palette, Plus, Search } from "lucide-react";
 import type { Notebook as NotebookData } from "./lib/types";
+import { createIMEGuard } from "./editor/ime-guard";
 import { readRecentDocuments } from "./lib/recent";
+import { searchWorkspaceDocuments } from "./lib/search";
 import { NotebookCover } from "./CoverPicker";
 import "./appearance.css";
 
@@ -34,8 +36,13 @@ function dateLabel(value?: string, short = false) {
 export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onTransfer, onSync, syncLabel, onMore, extensions, actions }: HomeProps) {
   const [search, setSearch] = useState("");
   const searchInput = useRef<HTMLInputElement>(null);
+  const imeGuard = useRef(createIMEGuard());
   const query = search.trim().toLocaleLowerCase();
-  const books = notebooks.filter(book => [book.name, ...book.documents.map(doc => doc.title)].join(" ").toLocaleLowerCase().includes(query));
+  const hits = query ? searchWorkspaceDocuments(notebooks, search) : [];
+  const hitBookIds = new Set(hits.map(hit => hit.book.id));
+  const books = notebooks.filter(book =>
+    !query || hitBookIds.has(book.id) || [book.name, ...book.documents.map(doc => doc.title)].join(" ").toLocaleLowerCase().includes(query)
+  );
   const documents = new Map(notebooks.flatMap(book => book.documents.map(doc => [doc.id, { book, doc }] as const)));
   const recent = readRecentDocuments().flatMap(entry => {
     const document = documents.get(entry.id);
@@ -58,7 +65,32 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
         <div className="tp-home-title"><h1>我的笔记</h1><button className="tp-button tp-primary" type="button" onClick={onCreate}><Plus />新建笔记</button></div>
         {extensions}
         {notebooks.length ? <>
-          <label className="tp-search-box"><Search aria-hidden="true" /><input ref={searchInput} placeholder="搜索笔记" aria-label="搜索笔记" value={search} onChange={event => setSearch(event.target.value)} /><kbd>搜索</kbd></label>
+          <label className="tp-search-box"><Search aria-hidden="true" /><input
+            ref={searchInput}
+            placeholder="搜索笔记或正文内容"
+            aria-label="搜索笔记或正文内容"
+            value={search}
+            onChange={event => setSearch(event.target.value)}
+            onCompositionStart={() => imeGuard.current.onCompositionStart()}
+            onCompositionEnd={event => imeGuard.current.onCompositionEnd(event.timeStamp)}
+            onKeyUp={event => imeGuard.current.onKeyUp(event.nativeEvent)}
+            onBlur={() => imeGuard.current.onBlur()}
+            onKeyDown={event => {
+              if (imeGuard.current.handleKeyDown(event.nativeEvent) !== "allow" || event.key !== "Enter") return;
+              if (hits.length) { event.preventDefault(); onOpen(hits[0].book.id, hits[0].doc.id); }
+              else if (books.length) { event.preventDefault(); onOpen(books[0].id); }
+            }}
+          /><kbd>搜索</kbd></label>
+          {query && hits.length > 0 && <div className="tp-search-hits" role="list" aria-label="匹配的文档">
+            {hits.slice(0, 8).map(hit => <button key={hit.doc.id} className="tp-search-hit" type="button" onClick={() => onOpen(hit.book.id, hit.doc.id)}>
+              <FileText aria-hidden="true" />
+              <div className="tp-search-hit-body">
+                <div className="tp-search-hit-title"><strong>{hit.doc.title}</strong><span>{hit.book.name}</span></div>
+                {hit.snippet && <p className="tp-search-hit-snippet">{hit.snippet}</p>}
+              </div>
+              <ChevronRight aria-hidden="true" />
+            </button>)}
+          </div>}
           {books.length ? <>
             <div className="tp-books-list">{books.map(book => {
               const updated = book.documents.reduce((last, doc) => doc.updatedAt > last ? doc.updatedAt : last, "");

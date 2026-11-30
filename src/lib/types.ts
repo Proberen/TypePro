@@ -57,7 +57,7 @@ export interface Workspace {
   plugins: InstalledPlugin[];
   extensions?: ExtensionState;
 }
-export type EditorMode = "edit" | "read";
+export type EditorMode = "edit" | "read" | "source";
 export interface TransferFile {
   name: string;
   bytes: number[];

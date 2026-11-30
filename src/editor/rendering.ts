@@ -20,6 +20,7 @@ export const MARKDOWN_OPTIONS = {
   mark: true,
   sub: true,
   sup: true,
+  callout: true,
 };
 const HIGHLIGHT_OPTIONS = { enable: true, style: 'github', defaultLang: '', lineNumber: false };
 const CODE_LANGUAGES = [
@@ -95,6 +96,13 @@ export function toggleCodeFold(button: HTMLButtonElement, documentId: string, on
   try { saveFolds(documentId, foldEntries(documentId)); }
   catch { onError?.('折叠状态无法保存，请检查设备剩余空间'); }
 }
+export function unfoldCodeBlock(block: HTMLElement, documentId: string): void {
+  if (!block.classList.contains('note-code-collapsed')) return;
+  const entry = foldEntries(documentId).find(item => item.id === block.dataset.foldId);
+  if (entry) entry.collapsed = false;
+  applyFold(block, false);
+  deferFoldSave(documentId);
+}
 function decorateFolds(root: HTMLElement, documentId: string) {
   const blocks = [...root.querySelectorAll<HTMLElement>('[data-type="code-block"],.note-codebox')].filter(block =>
     !block.parentElement?.closest('[data-type="code-block"]') && !block.querySelector('code.language-mermaid'));
@@ -134,12 +142,29 @@ export function refreshEditorDiagrams(root: HTMLElement) {
   });
 }
 
+export function stripCalloutIcons(root: ParentNode) {
+  const callouts = root instanceof HTMLElement && root.matches('blockquote.callout')
+    ? [root]
+    : [...root.querySelectorAll<HTMLElement>('blockquote.callout')];
+  callouts.forEach(callout => {
+    const info = callout.querySelector<HTMLElement>(':scope > .callout-info');
+    if (!info) return;
+    for (const node of [...info.childNodes]) {
+      if (node.nodeType === 3 && node.textContent) {
+        node.textContent = node.textContent.replace(/^(?:✏️|💡|❗|⚠️|🚨)\s*/u, '');
+        break;
+      }
+    }
+  });
+}
+
 /** Serialize a clone so resolved image URLs can never escape into stored Markdown. */
 export function snapshotMarkdown(editor: Vditor) {
-  if (!editor.vditor.ir!.element.querySelector('img[data-note-asset],.note-inline-style,.note-code-preview,.note-image-preview,ol[type="a"],.note-list-marker')) return editor.getValue();
+  if (!editor.vditor.ir!.element.querySelector('img[data-note-asset],.note-inline-style,.note-code-preview,.note-image-preview,ol[type="a"],.note-list-marker,blockquote.callout')) return editor.getValue();
   const clone = editor.vditor.ir!.element.cloneNode(true) as HTMLElement;
   clone.querySelectorAll('.note-code-preview').forEach(preview => preview.remove());
   stripImageResizeDecorations(clone);
+  stripCalloutIcons(clone);
   clone.querySelectorAll<HTMLImageElement>('img[data-note-asset]').forEach((image) => {
     image.setAttribute('src', image.dataset.noteAsset!);
     image.removeAttribute('data-note-asset');
@@ -351,7 +376,19 @@ export function enhanceEditor(root: HTMLElement, documentId: string, callbacks?:
   decorateFolds(root, documentId);
 }
 
-export async function renderReading(root: HTMLElement, markdown: string, documentId: string) {
+export function getBlockCodeEditor(root: HTMLElement, block: HTMLElement): CodeEditorHandle | undefined {
+  return codeSessions.get(root)?.widgets.get(block)?.editor;
+}
+
+let readingRenderSeq = 0;
+
+export async function renderReading(
+  root: HTMLElement,
+  markdown: string,
+  documentId: string,
+  resolveAsset?: (path: string) => Promise<string>,
+): Promise<void> {
+  const seq = ++readingRenderSeq;
   const html = await Vditor.md2html(markdown, {
     mode: 'light',
     cdn: EDITOR_ASSETS,
@@ -359,7 +396,28 @@ export async function renderReading(root: HTMLElement, markdown: string, documen
     math: { engine: 'KaTeX', inlineDigit: true },
     emojiPath: `${EDITOR_ASSETS}/dist/images/emoji`,
   });
+  if (seq !== readingRenderSeq) return;
   root.innerHTML = html;
+
+  root.querySelectorAll<HTMLElement>('[data-typepro-indent]').forEach(el => {
+    const indent = el.getAttribute('data-typepro-indent');
+    if (indent) el.style.setProperty('--note-list-indent-level', indent);
+  });
+  root.querySelectorAll<HTMLElement>('span[data-typepro-list="a"]').forEach(marker => {
+    const ol = marker.closest('ol');
+    if (ol) ol.setAttribute('type', 'a');
+    marker.remove();
+  });
+  root.querySelectorAll<HTMLElement>('span[data-typepro-indent]').forEach(marker => {
+    const indent = marker.getAttribute('data-typepro-indent');
+    const target = marker.closest<HTMLElement>('li, p');
+    if (target && indent) {
+      target.setAttribute('data-typepro-indent', indent);
+      target.style.setProperty('--note-list-indent-level', indent);
+    }
+    marker.remove();
+  });
+
   root.querySelectorAll<HTMLElement>('pre > code').forEach(code => {
     const language = [...code.classList].find(name => name.startsWith('language-'))?.replace(/^language-/, '') || '';
     if (language !== 'mermaid') code.parentElement?.replaceWith(createCodeBox(code.textContent || '', language, false));
@@ -370,5 +428,17 @@ export async function renderReading(root: HTMLElement, markdown: string, documen
     element.replaceWith(createDiagramPreview(element.textContent || '', false));
   });
   decorateFolds(root, documentId);
-  root.querySelectorAll<HTMLInputElement>('input').forEach((input) => { input.disabled = true; });
+  root.querySelectorAll<HTMLInputElement>('input').forEach((input) => {
+    if (input.type === 'checkbox') {
+      const li = input.closest('li');
+      if (li) {
+        li.classList.add('vditor-task');
+        if (input.checked) li.classList.add('vditor-task--done');
+      }
+    }
+    input.disabled = true;
+  });
+  if (resolveAsset) {
+    await createAssetRenderer(resolveAsset)(root);
+  }
 }

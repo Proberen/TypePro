@@ -314,5 +314,36 @@ export function runListEditingTests({ document: doc, lute, installListEditing, d
     api.input('insertText', 'x');
     assert(!pending.hasAttribute('data-typepro-list-exit'), 'transient indent leaked into normal typing');
   }));
+  for (const [prefix, checked] of [['[ ]', false], ['[x]', true], ['[X]', true], ['- [ ]', false], ['- [x]', true], ['- [X]', true]]) {
+    check(`task prefix ${prefix} space creates task item`, () => typing(prefix, api => {
+      const event = api.input('insertText', ' ');
+      const list = api.field.firstElementChild;
+      const item = list?.firstElementChild;
+      const checkbox = item?.querySelector(':scope > input[type="checkbox"]');
+      assert(event.defaultPrevented && api.operations === 1, 'task prefix should be one structure change');
+      assert(list.tagName === 'UL' && list.dataset.block === '0' && list.dataset.tight === 'true' && list.dataset.marker === '-', 'wrong task list attributes');
+      assert(item?.tagName === 'LI' && item.classList.contains('vditor-task') && item.dataset.marker === '*', 'missing task item class or marker');
+      assert(item.classList.contains('vditor-task--done') === checked, 'wrong task done state');
+      assert(checkbox && checkbox.checked === checked && (checked ? checkbox.hasAttribute('checked') : !checkbox.hasAttribute('checked')), 'wrong checkbox state');
+      assert(item.contains(view.getSelection().anchorNode), 'caret left the new task item');
+    }));
+  }
+  check('WKWebView compositionend followed by Enter does not split list item', () => fixture('- first\n', api => {
+    api.text('first');
+    api.field.dispatchEvent(new view.CompositionEvent('compositionstart', { bubbles: true }));
+    api.field.dispatchEvent(new view.CompositionEvent('compositionend', { bubbles: true }));
+    const event = api.key('Enter', { isComposing: false });
+    assert(event.defaultPrevented && api.operations === 0, 'WKWebView confirm Enter should be swallowed without splitting');
+    assert(api.field.querySelectorAll('li').length === 1, 'list item should not split');
+  }));
+  check('Space keyup after compositionend allows subsequent Enter to split list item', () => fixture('- first\n', api => {
+    api.text('first');
+    api.field.dispatchEvent(new view.CompositionEvent('compositionstart', { bubbles: true }));
+    api.field.dispatchEvent(new view.CompositionEvent('compositionend', { bubbles: true }));
+    api.field.dispatchEvent(new view.KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+    const event = api.key('Enter', { isComposing: false });
+    assert(event.defaultPrevented && api.operations === 1, 'Enter after Space keyup should split list item');
+    assert(api.field.querySelectorAll('li').length === 2, 'list item should split into two');
+  }));
   return { pass: results.every(result => result.pass), checks: results };
 }
