@@ -5,6 +5,13 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.3",
+    changes: [
+      "修复正文最后一行回车换行或继续输入时页面未自动跟随滚动到新行的问题，并同步修复大纲滚动跟随。",
+      "修复斜杠 / 语法菜单触发与实时搜索过滤，输入 / 后继续输入关键词即可即时筛选并回车插入。",
+    ],
+  },
+  {
     version: "1.8.2",
     changes: [
       "支持在外观设置中自由调节正文宽度（720px–1400px 滑块或一键铺满），默认放宽至 960px。",

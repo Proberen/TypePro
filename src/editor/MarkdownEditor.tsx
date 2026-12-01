@@ -742,7 +742,9 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       input: () => {
         if (!disposed && !imeGuard.current.isComposing) {
           collect();
-          syncInlineSlash();
+          checkOrSyncInlineSlash();
+          const field = editorRef.current?.vditor.ir?.element;
+          if (field) requestAnimationFrame(() => ensureCaretVisible(field));
         }
       },
       blur: () => { if (!disposed) collect(); },
@@ -763,6 +765,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         const field = instance.vditor.ir!.element;
         field.setAttribute('role', 'textbox'); field.setAttribute('aria-label', 'Markdown 正文'); field.setAttribute('aria-multiline', 'true'); field.setAttribute('spellcheck', 'false');
         field.addEventListener('scroll', updateActiveHeading, { passive: true });
+        field.parentElement?.addEventListener('scroll', updateActiveHeading, { passive: true });
         removeListEditing = installListEditing({ field, transact: mutate => {
           if (propsRef.current.mode !== 'edit' || imeGuard.current.isComposing) return false;
           commitCodeHistory();
@@ -772,6 +775,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
             return true;
           });
           if (changed) {
+            requestAnimationFrame(() => ensureCaretVisible(field));
             savedSelection.current = captureRichSelection(field);
             collect(); blockControls.current?.refresh(); imageControls.current?.refresh(); tableControls.current?.refresh();
           }
@@ -816,10 +820,53 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         setReady(true); getHeadings(); enhance();
       },
     });
+    function ensureCaretVisible(field: HTMLElement) {
+      if (disposed || propsRef.current.mode !== 'edit') return;
+      const scroller = field.closest<HTMLElement>('.vditor-ir') || field;
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount || !sel.isCollapsed || !field.contains(sel.anchorNode)) return;
+      const range = sel.getRangeAt(0).cloneRange();
+      let rect: DOMRect | undefined = [...range.getClientRects()].find(r => r.height > 0);
+      if (!rect) {
+        const node = range.startContainer;
+        const el = node.nodeType === Node.ELEMENT_NODE ? node as HTMLElement : node.parentElement;
+        const target = el && el !== field ? el : null;
+        const b = target?.getBoundingClientRect();
+        if (b && b.height > 0) rect = b;
+      }
+      if (!rect) return;
+      const box = scroller.getBoundingClientRect();
+      const bottomLimit = box.bottom - 56;
+      const topLimit = box.top + 24;
+      if (rect.bottom > bottomLimit) scroller.scrollTop += rect.bottom - bottomLimit;
+      else if (rect.top < topLimit) scroller.scrollTop -= topLimit - rect.top;
+    }
+    function checkOrSyncInlineSlash() {
+      if (slashAnchorRef.current) {
+        syncInlineSlash();
+        return;
+      }
+      if (propsRef.current.mode !== 'edit' || imeGuard.current.isComposing) return;
+      const field = editorRef.current?.vditor.ir?.element;
+      const sel = window.getSelection();
+      if (!field || !sel || !sel.rangeCount || !sel.isCollapsed || !field.contains(sel.anchorNode)) return;
+      const curNode = sel.anchorNode!;
+      if (curNode.nodeType !== Node.TEXT_NODE) return;
+      const parent = curNode.parentElement;
+      if (parent?.closest('[data-type="code-block"],pre:not(.vditor-reset),code,[data-type="code"]')) return;
+      const textNode = curNode as Text;
+      const curOffset = sel.anchorOffset;
+      const before = textNode.data.slice(0, curOffset);
+      if (!/(?:^|\s)\/$/.test(before)) return;
+      const curBlock = parent?.closest<HTMLElement>('p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th');
+      if (!curBlock) return;
+      slashAnchorRef.current = { block: curBlock, node: textNode, offset: curOffset - 1 };
+      openSlash('');
+    }
     function syncInlineSlash() {
       const anchor = slashAnchorRef.current;
       const field = editorRef.current?.vditor.ir?.element;
-      if (!anchor || !field || !anchor.node.isConnected || propsRef.current.mode !== 'edit') {
+      if (!anchor || !field || propsRef.current.mode !== 'edit') {
         if (anchor) closeSlash(false);
         return;
       }
@@ -830,25 +877,22 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       }
       const curNode = sel.anchorNode!;
       const curOffset = sel.anchorOffset;
-      const curBlock = (curNode.nodeType === Node.ELEMENT_NODE ? curNode as HTMLElement : curNode.parentElement)?.closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th');
-      if (curBlock !== anchor.block) {
+      const curBlock = (curNode.nodeType === Node.ELEMENT_NODE ? curNode as HTMLElement : curNode.parentElement)?.closest<HTMLElement>('p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th');
+      if (!curBlock || curNode.nodeType !== Node.TEXT_NODE) {
         closeSlash(false);
         return;
       }
-      if (curNode !== anchor.node || curOffset <= anchor.offset) {
+      const textNode = curNode as Text;
+      const before = textNode.data.slice(0, curOffset);
+      const match = /(?:^|\s)(\/[^\s/]*)$/.exec(before);
+      if (!match) {
         closeSlash(false);
         return;
       }
-      const raw = anchor.node.data.slice(anchor.offset, curOffset);
-      if (!raw.startsWith('/')) {
-        closeSlash(false);
-        return;
-      }
+      const raw = match[1];
+      const slashOffset = curOffset - raw.length;
+      slashAnchorRef.current = { block: curBlock, node: textNode, offset: slashOffset };
       const query = raw.slice(1);
-      if (/\s/.test(query) || (query.length > 0 && filterSlashCommands(query).length === 0)) {
-        closeSlash(false);
-        return;
-      }
       setSlash(prev => prev ? { ...prev, inlineQuery: query } : prev);
     }
     const selectionChange = () => {
@@ -900,21 +944,6 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
               return;
             }
           }
-        }
-        if (event.data === '/' && canOpenSlash()) {
-          requestAnimationFrame(() => {
-            if (disposed || imeGuard.current.isComposing) return;
-            const s = window.getSelection();
-            const node = s?.anchorNode;
-            if (!s || !s.isCollapsed || node?.nodeType !== Node.TEXT_NODE) return;
-            const textNode = node as Text;
-            const offset = s.anchorOffset - 1;
-            if (offset < 0 || textNode.data[offset] !== '/') return;
-            const block = textNode.parentElement?.closest<HTMLElement>('p,h1,h2,h3,h4,h5,h6,li,blockquote,td,th');
-            if (!block) return;
-            slashAnchorRef.current = { block, node: textNode, offset };
-            openSlash('');
-          });
         }
       }
     };
@@ -1236,7 +1265,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
 
   return <div ref={rootRef} className={`markdown-editor mode-${props.mode}`} data-theme={props.theme || 'light'} data-document-id={props.documentId}
     onCompositionStartCapture={event => { if (!(event.target as HTMLElement).closest('.cm-editor')) { commitCodeHistory(); imeGuard.current.onCompositionStart(); } }}
-    onCompositionEndCapture={event => { if ((event.target as HTMLElement).closest('.cm-editor')) return; imeGuard.current.onCompositionEnd(event.timeStamp); requestAnimationFrame(() => { if (alive.current && propsRef.current.mode === 'edit') collect(); }); }}
+    onCompositionEndCapture={event => { if ((event.target as HTMLElement).closest('.cm-editor')) return; imeGuard.current.onCompositionEnd(event.timeStamp); requestAnimationFrame(() => { if (alive.current && propsRef.current.mode === 'edit') { collect(); const field = editorRef.current?.vditor.ir?.element; if (field) { const scroller = field.closest<HTMLElement>('.vditor-ir') || field; const sel = window.getSelection(); if (sel?.rangeCount && sel.isCollapsed && field.contains(sel.anchorNode)) { const r = sel.getRangeAt(0).getClientRects()[0]; const box = scroller.getBoundingClientRect(); if (r && r.bottom > box.bottom - 56) scroller.scrollTop += r.bottom - (box.bottom - 56); } } } }); }}
     onKeyUpCapture={event => { if (!(event.target as HTMLElement).closest('.cm-editor')) imeGuard.current.onKeyUp(event.nativeEvent); }}
     onPointerDownCapture={() => { imeGuard.current.onPointerDown(); }}
     onBlurCapture={event => { if (!rootRef.current?.contains(event.relatedTarget as Node | null)) imeGuard.current.onBlur(); }}
