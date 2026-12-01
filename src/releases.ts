@@ -5,6 +5,13 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.2",
+    changes: [
+      "支持在外观设置中自由调节正文宽度（720px–1400px 滑块或一键铺满），默认放宽至 960px。",
+      "优化文档大纲为左侧轻量悬浮面板，移除垂直分割线，展开大纲不再挤占正文篇幅。",
+    ],
+  },
+  {
     version: "1.8.1",
     changes: [
       "修复正文居中行宽下编辑页面右侧出现多余内层滚动条的问题，保持单层轻量隐形滚动条。",

@@ -4,7 +4,7 @@
 .markdown-editor .markdown-visual { flex:1; min-height:0; border:0; border-radius:0; background:var(--bg,#fff); }
 .markdown-editor .vditor-content { min-height:0; }
 .markdown-editor .vditor-ir { overflow:auto; background:var(--bg,#fff); scrollbar-width:thin; }
-.markdown-editor .vditor-ir pre.vditor-reset,.markdown-editor .note-reading-content { box-sizing:border-box; width:100%; max-width:var(--document-max-width,820px); margin:0 auto; padding:64px 40px 80px!important; }
+.markdown-editor .vditor-ir pre.vditor-reset,.markdown-editor .note-reading-content { box-sizing:border-box; width:100%; max-width:var(--document-max-width,960px); margin:0 auto; padding:64px 40px 80px!important; }
 .markdown-editor .vditor-ir pre.vditor-reset { min-height:100%; height:auto; overflow:visible; background:var(--bg,#fff); }
 .markdown-editor.mode-edit .vditor-ir pre.vditor-reset { cursor:text; }
 .markdown-editor .note-line-gutter { cursor:default; }
@@ -230,7 +230,7 @@
 .markdown-editor .markdown-source { flex:1; min-width:0; min-height:0; display:flex; flex-direction:column; background:var(--bg); }
 .markdown-editor .markdown-source .typepro-code-editor,.markdown-editor .markdown-source .cm-editor { flex:1; min-height:0; height:100%; background:var(--bg); }
 .markdown-editor .markdown-source .cm-scroller { overflow:auto; }
-.markdown-editor .markdown-source .cm-content { max-width:var(--document-max-width,820px); width:100%; margin:0 auto; padding:48px 40px 80px; font-size:calc(var(--document-font,17px) - 2px); line-height:1.8; }
+.markdown-editor .markdown-source .cm-content { max-width:var(--document-max-width,960px); width:100%; margin:0 auto; padding:48px 40px 80px; font-size:calc(var(--document-font,17px) - 2px); line-height:1.8; }
 @media (max-width:700px) { .markdown-editor .markdown-source .cm-content { max-width:none; padding:20px 18px 56px; } }
 
 .note-table-controls { position:fixed; z-index:45; display:inline-flex; align-items:center; gap:2px; padding:4px 6px; border-radius:10px; background:var(--panel,#fff); border:1px solid var(--editor-border); box-shadow:var(--shadow); }
