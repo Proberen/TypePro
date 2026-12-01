@@ -5,6 +5,12 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.6",
+    changes: [
+      "重构正文居中行宽为动态对称内边距，恢复编辑器原生单滚动容器模型，彻底解决末行回车不跟随与拉到底部后在上方输入异常跳动的问题。",
+    ],
+  },
+  {
     version: "1.8.5",
     changes: [
       "修复正文中间位置输入时偶发误触发页面自动滚动的问题，仅在光标真正超出可视区边缘时才平滑跟随。",

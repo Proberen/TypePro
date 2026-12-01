@@ -71,7 +71,7 @@ export function useAppearance() {
       "--accent-wash": wash,
       "--accent-ring": mix(settings.accent, dark ? "#304054" : "#ffffff", 0.48),
       "--document-font": `${settings.font}px`,
-      "--document-max-width": settings.width === "full" ? "none" : `${settings.width}px`,
+      "--document-max-width": settings.width === "full" ? "100%" : `${settings.width}px`,
     };
     Object.entries(variables).forEach(([key, value]) => root.style.setProperty(key, value));
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch { /* Preferences remain usable when storage is unavailable. */ }

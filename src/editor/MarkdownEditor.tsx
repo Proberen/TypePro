@@ -744,8 +744,6 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         if (!disposed && !imeGuard.current.isComposing) {
           collect();
           checkOrSyncInlineSlash();
-          const field = editorRef.current?.vditor.ir?.element;
-          if (field) requestAnimationFrame(() => ensureCaretVisible(field));
         }
       },
       blur: () => { if (!disposed) collect(); },
@@ -766,7 +764,6 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         const field = instance.vditor.ir!.element;
         field.setAttribute('role', 'textbox'); field.setAttribute('aria-label', 'Markdown 正文'); field.setAttribute('aria-multiline', 'true'); field.setAttribute('spellcheck', 'false');
         field.addEventListener('scroll', updateActiveHeading, { passive: true });
-        field.parentElement?.addEventListener('scroll', updateActiveHeading, { passive: true });
         removeListEditing = installListEditing({ field, transact: mutate => {
           if (propsRef.current.mode !== 'edit' || imeGuard.current.isComposing) return false;
           commitCodeHistory();
@@ -776,7 +773,6 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
             return true;
           });
           if (changed) {
-            requestAnimationFrame(() => ensureCaretVisible(field));
             savedSelection.current = captureRichSelection(field);
             collect(); blockControls.current?.refresh(); imageControls.current?.refresh(); tableControls.current?.refresh();
           }
@@ -821,27 +817,6 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         setReady(true); getHeadings(); enhance();
       },
     });
-    function ensureCaretVisible(field: HTMLElement) {
-      if (disposed || propsRef.current.mode !== 'edit') return;
-      const scroller = field.closest<HTMLElement>('.vditor-ir') || field;
-      const sel = window.getSelection();
-      if (!sel || !sel.rangeCount || !sel.isCollapsed || !field.contains(sel.anchorNode)) return;
-      const range = sel.getRangeAt(0).cloneRange();
-      let rect: DOMRect | undefined = [...range.getClientRects()].find(r => r.height > 0 && r.height <= 64);
-      if (!rect) {
-        const node = range.startContainer;
-        const el = node.nodeType === Node.ELEMENT_NODE ? node as HTMLElement : node.parentElement;
-        const target = el && el !== field && /^(P|LI|H[1-6])$/.test(el.tagName) ? el : null;
-        const b = target?.getBoundingClientRect();
-        if (b && b.height > 0 && b.height <= 64) rect = b;
-      }
-      if (!rect) return;
-      const box = scroller.getBoundingClientRect();
-      const bottomLimit = box.bottom - 16;
-      const topLimit = box.top + 8;
-      if (rect.bottom > bottomLimit) scroller.scrollTop += rect.bottom - bottomLimit;
-      else if (rect.top < topLimit) scroller.scrollTop -= topLimit - rect.top;
-    }
     function checkOrSyncInlineSlash() {
       if (slashAnchorRef.current) {
         syncInlineSlash();
@@ -1296,15 +1271,6 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
           }
         }
         collect();
-        if (field) {
-          const scroller = field.closest<HTMLElement>('.vditor-ir') || field;
-          const sel = window.getSelection();
-          if (sel?.rangeCount && sel.isCollapsed && field.contains(sel.anchorNode)) {
-            const r = sel.getRangeAt(0).getClientRects()[0];
-            const box = scroller.getBoundingClientRect();
-            if (r && r.height > 0 && r.height <= 64 && r.bottom > box.bottom - 16) scroller.scrollTop += r.bottom - (box.bottom - 16);
-          }
-        }
       });
     }}
     onKeyUpCapture={event => { if (!(event.target as HTMLElement).closest('.cm-editor')) imeGuard.current.onKeyUp(event.nativeEvent); }}
