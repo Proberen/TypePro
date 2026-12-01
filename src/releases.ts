@@ -5,6 +5,12 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.5",
+    changes: [
+      "修复正文中间位置输入时偶发误触发页面自动滚动的问题，仅在光标真正超出可视区边缘时才平滑跟随。",
+    ],
+  },
+  {
     version: "1.8.4",
     changes: [
       "修复无序/有序列表首项 Tab 缩进后回车进入第二项、使用中文输入法输入时缩进自动回退的问题。",

@@ -827,18 +827,18 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       const sel = window.getSelection();
       if (!sel || !sel.rangeCount || !sel.isCollapsed || !field.contains(sel.anchorNode)) return;
       const range = sel.getRangeAt(0).cloneRange();
-      let rect: DOMRect | undefined = [...range.getClientRects()].find(r => r.height > 0);
+      let rect: DOMRect | undefined = [...range.getClientRects()].find(r => r.height > 0 && r.height <= 64);
       if (!rect) {
         const node = range.startContainer;
         const el = node.nodeType === Node.ELEMENT_NODE ? node as HTMLElement : node.parentElement;
-        const target = el && el !== field ? el : null;
+        const target = el && el !== field && /^(P|LI|H[1-6])$/.test(el.tagName) ? el : null;
         const b = target?.getBoundingClientRect();
-        if (b && b.height > 0) rect = b;
+        if (b && b.height > 0 && b.height <= 64) rect = b;
       }
       if (!rect) return;
       const box = scroller.getBoundingClientRect();
-      const bottomLimit = box.bottom - 56;
-      const topLimit = box.top + 24;
+      const bottomLimit = box.bottom - 16;
+      const topLimit = box.top + 8;
       if (rect.bottom > bottomLimit) scroller.scrollTop += rect.bottom - bottomLimit;
       else if (rect.top < topLimit) scroller.scrollTop -= topLimit - rect.top;
     }
@@ -1302,7 +1302,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
           if (sel?.rangeCount && sel.isCollapsed && field.contains(sel.anchorNode)) {
             const r = sel.getRangeAt(0).getClientRects()[0];
             const box = scroller.getBoundingClientRect();
-            if (r && r.bottom > box.bottom - 56) scroller.scrollTop += r.bottom - (box.bottom - 56);
+            if (r && r.height > 0 && r.height <= 64 && r.bottom > box.bottom - 16) scroller.scrollTop += r.bottom - (box.bottom - 16);
           }
         }
       });
