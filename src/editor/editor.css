@@ -3,9 +3,9 @@
 .markdown-editor ::selection { background:var(--accent-ring,#bdd9f3); }
 .markdown-editor .markdown-visual { flex:1; min-height:0; border:0; border-radius:0; background:var(--bg,#fff); }
 .markdown-editor .vditor-content { min-height:0; }
-.markdown-editor .vditor-ir { overflow:auto; background:var(--bg,#fff); }
+.markdown-editor .vditor-ir { overflow:auto; background:var(--bg,#fff); scrollbar-width:thin; }
 .markdown-editor .vditor-ir pre.vditor-reset,.markdown-editor .note-reading-content { box-sizing:border-box; width:100%; max-width:var(--document-max-width,820px); margin:0 auto; padding:64px 40px 80px!important; }
-.markdown-editor .vditor-ir pre.vditor-reset { min-height:100%; background:var(--bg,#fff); }
+.markdown-editor .vditor-ir pre.vditor-reset { min-height:100%; height:auto; overflow:visible; background:var(--bg,#fff); }
 .markdown-editor.mode-edit .vditor-ir pre.vditor-reset { cursor:text; }
 .markdown-editor .note-line-gutter { cursor:default; }
 .markdown-editor .vditor-toolbar,.markdown-editor .vditor-counter,.markdown-editor .vditor-resize { display:none!important; }
