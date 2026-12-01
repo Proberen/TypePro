@@ -91,7 +91,26 @@ test('searchWorkspaceDocuments matches body-only keywords with context snippet a
   assert.equal(hits.length, 2);
   assert.equal(hits[0].doc.id, 'd2');
   assert.equal(hits[0].matchIn, 'title');
+  assert.equal(hits[0].bodyTerm, undefined);
   assert.equal(hits[1].doc.id, 'd1');
   assert.equal(hits[1].matchIn, 'body');
   assert.match(hits[1].snippet, /输入法兼容/);
+  assert.equal(hits[1].bodyTerm, '输入法兼容');
+  const [multiTerm] = searchWorkspaceDocuments(notebooks, '兼容 TypePro');
+  assert.equal(multiTerm.bodyTerm, 'typepro');
+  assert.match(multiTerm.snippet, /TypePro/);
+  const metadata = [{ ...notebooks[0], documents: [{ ...notebooks[0].documents[1], markdown: '常规记录。' }] }];
+  const [metadataOnly] = searchWorkspaceDocuments(metadata, '工作 清单');
+  assert.equal(metadataOnly.bodyTerm, undefined);
+});
+
+test('home search preserves underscores inside words and strips emphasis around them', () => {
+  const document = { id: 'd1', title: '字段', markdown: '# _字段_\n\n检查 __foo_bar__ 和 alpha__beta。', updatedAt: '' };
+  const notebooks = [{ id: 'b1', name: '手册', documents: [document] }];
+  assert.equal(extractDocumentTitle(document.markdown, ''), '字段');
+  assert.equal(plainTextFromMarkdown(document.markdown), '字段\n检查 foo_bar 和 alpha__beta。');
+  const [hit] = searchWorkspaceDocuments(notebooks, 'FOO_BAR');
+  assert.equal(hit.bodyTerm, 'foo_bar');
+  assert.match(hit.snippet, /foo_bar/);
+  assert.deepEqual(searchWorkspaceDocuments(notebooks, 'foobar'), []);
 });

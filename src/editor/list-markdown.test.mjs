@@ -23,6 +23,20 @@ export function runListMarkdownTests({ document: doc, lute, listKind, listIndent
     catch (error) { checks.push({ name, pass: false, error: error.message }); }
   };
 
+  check('sized images keep their block or inline layout through the first list edit', () => {
+    const img = '<img src="../../assets/example.png" width="320">';
+    const root = reopen('<ul><li data-typepro-indent="1"><p>Section</p><ul>'
+      + '<li>\n' + img + '\n</li><li><p>' + img + '</p></li><li>Caption ' + img + '</li></ul></li></ul>');
+    const layout = () => [...root.querySelectorAll('[data-type="html-block"][data-block],[data-type="html-inline"]')]
+      .filter(item => item.querySelector('code')?.textContent.includes('<img'))
+      .map(item => item.dataset.type).join(',');
+    const initial = layout();
+    assert(initial === 'html-block,html-block,html-inline', 'image layout on open: ' + initial);
+    spin(root);
+    assert(layout() === initial, 'typing changed the layout of untouched images');
+    assert((save(root).match(/width="320"/g) || []).length === 3, 'saved image widths changed');
+  });
+
   check('alphabetic list survives normalization, save and reopen without exposing metadata', () => {
     const root = reopen('<ol type="a"><li>first</li><li>second</li></ol>');
     assert(listKind(root.firstElementChild) === 'alpha', 'HTML list was not hydrated');

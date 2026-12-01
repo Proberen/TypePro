@@ -257,7 +257,8 @@
 .markdown-editor .vditor-reset details { border:1px solid var(--editor-border); border-radius:8px; padding:10px 14px; background:var(--side,#f7f9fc); margin:16px 0; }
 .markdown-editor .vditor-reset summary { cursor:pointer; font-weight:600; color:var(--text,#243044); }
 .markdown-editor .vditor-reset kbd { display:inline-block; padding:2px 6px; font-size:12px; font-family:'SFMono-Regular',Consolas,monospace; color:var(--body-text,#3c4758); background:var(--side,#f7f9fc); border:1px solid var(--editor-border); border-bottom-width:2px; border-radius:5px; line-height:1.4; }
-.markdown-editor .vditor-reset li.vditor-task--done { color:var(--muted,#8792a3); text-decoration:line-through; }
+.markdown-editor .vditor-reset li.vditor-task--done,
+.markdown-editor .vditor-reset li.vditor-task:has(> input[type="checkbox"]:checked) { color:var(--muted,#8792a3); text-decoration:line-through; }
 .markdown-editor .vditor-reset [data-type='footnotes-block']::before,.markdown-editor .vditor-reset [data-type='link-ref-defs-block']::before,.markdown-editor .vditor-reset [data-type='toc-block']::before,.markdown-editor .vditor-reset blockquote.callout::before { display:none!important; content:none!important; }
 .markdown-editor .vditor-ir__marker--heading,.markdown-editor .vditor-ir__marker--bi,.markdown-editor .vditor-ir__marker--link,.markdown-editor .vditor-ir__marker--pre,.markdown-editor .vditor-ir__marker--bracket { color:var(--muted,#8792a3)!important; background:transparent; }
 

@@ -29,6 +29,19 @@ test('source input and external updates keep trailing whitespace and no final ne
   assert.equal(source.value, 'external\r\n');
 });
 
+test('a source edit invalidates the previous rich baseline until the current source is rendered', () => {
+  const source = new SourceBuffer('old');
+  source.baseline('old\n');
+  source.replace('updated  ');
+  assert.equal(source.needsRender, true);
+  assert.equal(source.accept('old\n'), false);
+  assert.equal(source.value, 'updated  ');
+  source.baseline('updated\n');
+  assert.equal(source.needsRender, false);
+  assert.equal(source.accept('edited after reading\n'), true);
+  assert.equal(source.value, 'edited after reading\n');
+});
+
 test('IR preserves canonical image references and excludes rendered diagram content', () => {
   const lute = globalThis.Lute.New();
   lute.SetSanitize(true);

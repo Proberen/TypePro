@@ -2,6 +2,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { ArrowDownUp, CheckCircle2, ChevronRight, FileText, GitBranch, MoreHorizontal, Notebook, Palette, Plus, Search } from "lucide-react";
 import type { Notebook as NotebookData } from "./lib/types";
 import { createIMEGuard } from "./editor/ime-guard";
+import { native } from "./lib/bridge";
 import { readRecentDocuments } from "./lib/recent";
 import { searchWorkspaceDocuments } from "./lib/search";
 import { NotebookCover } from "./CoverPicker";
@@ -9,7 +10,7 @@ import "./appearance.css";
 
 export interface HomeProps {
   notebooks: NotebookData[];
-  onOpen: (bookId: string, docId?: string) => void;
+  onOpen: (bookId: string, docId?: string, bodyTerm?: string) => void;
   onCreate: () => void;
   onMenu: (bookId: string, anchor: HTMLElement) => void;
   onTheme: () => void;
@@ -50,7 +51,7 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
   }).slice(0, 2);
 
   return <main className="tp-home">
-    <header className="tp-home-header">
+    <header className="tp-home-header" data-tauri-drag-region={native && !/Android/i.test(navigator.userAgent) ? "deep" : undefined}>
       <span className="tp-brand"><img src="/typepro-logo.png" alt="" /><span>TypePro</span></span>
       <div className="tp-header-actions">
         {actions}
@@ -77,12 +78,12 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
             onBlur={() => imeGuard.current.onBlur()}
             onKeyDown={event => {
               if (imeGuard.current.handleKeyDown(event.nativeEvent) !== "allow" || event.key !== "Enter") return;
-              if (hits.length) { event.preventDefault(); onOpen(hits[0].book.id, hits[0].doc.id); }
+              if (hits.length) { event.preventDefault(); onOpen(hits[0].book.id, hits[0].doc.id, hits[0].bodyTerm); }
               else if (books.length) { event.preventDefault(); onOpen(books[0].id); }
             }}
           /><kbd>搜索</kbd></label>
           {query && hits.length > 0 && <div className="tp-search-hits" role="list" aria-label="匹配的文档">
-            {hits.slice(0, 8).map(hit => <button key={hit.doc.id} className="tp-search-hit" type="button" onClick={() => onOpen(hit.book.id, hit.doc.id)}>
+            {hits.slice(0, 8).map(hit => <button key={hit.doc.id} className="tp-search-hit" type="button" onClick={() => onOpen(hit.book.id, hit.doc.id, hit.bodyTerm)}>
               <FileText aria-hidden="true" />
               <div className="tp-search-hit-body">
                 <div className="tp-search-hit-title"><strong>{hit.doc.title}</strong><span>{hit.book.name}</span></div>

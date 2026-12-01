@@ -7,6 +7,10 @@ export class SourceBuffer {
     this.value = source;
   }
 
+  get needsRender() {
+    return this.rendered === null;
+  }
+
   replace(source: string, rendered: string | null = null) {
     this.value = source;
     this.rendered = rendered;

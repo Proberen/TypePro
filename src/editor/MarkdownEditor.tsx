@@ -13,7 +13,7 @@ import {
 import Vditor from 'vditor';
 import type { EditorMode } from '../lib/types';
 import { SourceBuffer } from './SourceBuffer';
-import { installCodeUndoBridge, runIRTransaction } from './code-editor-undo';
+import { installCodeUndoBridge, restoreAfterEditorLayout, runIRTransaction } from './code-editor-undo';
 import { applyBlockOperation } from './block-actions';
 import { installBlockControls, type BlockOperation } from './block-controls';
 import { installImageResizeControls } from './image-resize';
@@ -62,9 +62,11 @@ export interface EditorHeading { id: string; text: string; level: number }
 export interface EditorHandle {
   insertText(text: string): void;
   focus(): void;
+  prepareModeChange(): void;
   getValue(): string;
   getSelection(): string;
   executeCommand(id: string): void;
+  findBodyText(query: string): void;
   getHeadings(): EditorHeading[];
   scrollToHeading(id: string): void;
 }
@@ -75,6 +77,7 @@ export interface MarkdownEditorProps {
   theme?: 'light' | 'dark';
   onChange: (markdown: string, edit?: { beforePlain: string; afterPlain: string; history?: 'undo' | 'redo' }) => void;
   onReady?: (api: EditorHandle) => void;
+  onRequestFindSource?: () => void;
   onHeadingsChange?: (headings: EditorHeading[]) => void;
   onActiveHeadingChange?: (id: string) => void;
   onError?: (error: string) => void;
@@ -88,8 +91,6 @@ export interface MarkdownEditorProps {
 const TOOLBAR_COMMANDS: Record<string, string> = { bold: 'bold', italic: 'italic', strike: 'strike', inlinecode: 'inline-code', bullet: 'list', ordered: 'ordered-list', task: 'check', quote: 'quote' };
 const HEADING_SELECTOR = 'h1,h2,h3,h4,h5,h6';
 const CALLOUT_TYPES = ['NOTE', 'TIP', 'IMPORTANT', 'WARNING', 'CAUTION'] as const;
-const elementScrollRatio = (el: HTMLElement | null | undefined) => el ? el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight) : 0;
-const applyElementScrollRatio = (el: HTMLElement | null | undefined, ratio: number) => { if (el) el.scrollTop = ratio * Math.max(0, el.scrollHeight - el.clientHeight); };
 
 function parseSourceHeadings(markdown: string): EditorHeading[] {
   const offsets = headingSourceOffsets(markdown);
@@ -139,12 +140,14 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   const savedSelection = useRef<RichSelection | null>(null);
   const headingsRef = useRef<EditorHeading[]>([]);
   const scrollRatioRef = useRef(0);
+  const layoutScroll = useRef<{ purpose: 'mode' | 'find'; cancel(): void } | null>(null);
   const prevModeRef = useRef<EditorMode>(props.mode);
   const slashAnchorRef = useRef<{ block: HTMLElement; node: Text; offset: number } | null>(null);
   const composingIndentRef = useRef<number>(0);
   const scrollSpyFrame = useRef(0);
   const [value, setValue] = useState(props.markdown);
   const [ready, setReady] = useState(false);
+  const [readingPage, setReadingPage] = useState<HTMLDivElement | null>(null);
   const [activeStyle, setActiveStyle] = useState<{ fontFamily: string; heading: string }>({ fontFamily: '', heading: 'paragraph' });
   const [slash, setSlash] = useState<{ x: number; y: number; inlineQuery?: string } | null>(null);
   const [linkDialog, setLinkDialog] = useState<{ kind: 'link' | 'image'; label: string; url: string; error: string } | null>(null);
@@ -158,10 +161,12 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   const [findIndex, setFindIndex] = useState(0);
   const [findTotal, setFindTotal] = useState(0);
   const findTargetsRef = useRef<DOMSearchTarget[]>([]);
+  const revealedFind = useRef<{ query: string; caseSensitive: boolean } | null>(null);
+  const openingFind = useRef<string | undefined>(undefined);
 
   function getHeadings() {
     const field = editorRef.current?.vditor.ir?.element;
-    const headings = (field && propsRef.current.mode !== 'source')
+    const headings = (field && !buffer.current.needsRender && propsRef.current.mode !== 'source')
       ? [...field.querySelectorAll<HTMLElement>(HEADING_SELECTOR)].filter(node => !node.closest('[data-render]')).map((node, index) => {
           const clone = node.cloneNode(true) as HTMLElement;
           clone.querySelectorAll('.vditor-ir__marker').forEach(marker => marker.remove());
@@ -390,6 +395,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     });
   }
   function scrollToHeading(id: string) {
+    layoutScroll.current?.cancel();
     const index = Number(id.replace('heading-', ''));
     if (!Number.isInteger(index) || index < 0) return;
     if (propsRef.current.mode === 'source') {
@@ -660,6 +666,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   }
   const apiRef = useRef<EditorHandle>({
     insertText,
+    prepareModeChange,
     focus: () => {
       if (propsRef.current.mode === 'source') sourceEditorRef.current?.focus();
       else restoreSelection();
@@ -671,6 +678,13 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     },
     getSelection: () => selectedText(),
     executeCommand,
+    findBodyText: query => {
+      openingFind.current = query;
+      setFindQuery(query);
+      setFindCaseSensitive(false);
+      setFindShowReplace(false);
+      setFindOpen(true);
+    },
     getHeadings,
     scrollToHeading,
   });
@@ -708,17 +722,20 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     }
     let disposed = false;
     let frame = 0;
+    let endScrollFrame = 0;
     let restoreUndo: (() => void) | undefined;
+    let removeInputViewport: (() => void) | undefined;
     let removeListEditing: (() => void) | undefined;
     let removeListClipboard: (() => void) | undefined;
     const assets = createAssetRenderer(path => propsRef.current.resolveAsset(path));
     const enhance = () => { if (!disposed && !imeGuard.current.isComposing) {
       if (editorRef.current) prepareLists(editorRef.current);
-      decorateResizableImages(mount); assets(root); enhanceEditor(mount, propsRef.current.documentId, {
+      decorateResizableImages(mount); const renderedAssets = assets(root); enhanceEditor(mount, propsRef.current.documentId, {
         onChange: () => { codeHistoryDirty.current = true; clearTimeout(codeCollectTimer.current); codeCollectTimer.current = setTimeout(() => { if (!disposed) collect(); }, 180); },
         onError: message => propsRef.current.onError?.(message),
       });
       blockControls.current?.refresh(); imageControls.current?.refresh(); tableControls.current?.refresh();
+      return renderedAssets;
     } };
     const observer = new MutationObserver(records => {
       // CodeMirror paints its own DOM and updates only its canonical raw code.
@@ -762,6 +779,49 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         });
         instance.setValue(buffer.current.value); prepareLists(instance); buffer.current.baseline(snapshotMarkdown(instance));
         const field = instance.vditor.ir!.element;
+        if (field.closest('.native-mac')) {
+          let bookmark: { block: Element; top: number } | undefined;
+          let cancelRestore = () => {};
+          const capture = (event: Event) => {
+            bookmark = undefined;
+            if (event.target !== field || event instanceof InputEvent && (event.isComposing || !['insertText', 'insertFromComposition', 'insertReplacementText'].includes(event.inputType))) return;
+            const selection = field.ownerDocument.getSelection();
+            const node = selection?.focusNode;
+            if (!selection?.rangeCount || !selection.isCollapsed || !node) return;
+            const block = (node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement)?.closest('.vditor-reset > *');
+            if (!block?.querySelector('img')) return;
+            const caret = selection.getRangeAt(0).getBoundingClientRect();
+            const viewport = field.getBoundingClientRect();
+            if (caret.height && caret.top >= viewport.top && caret.bottom <= viewport.bottom) bookmark = { block, top: caret.top };
+          };
+          const restore = () => {
+            const previous = bookmark;
+            bookmark = undefined;
+            // Ordinary typing can replace an entire list, briefly losing its image heights.
+            if (!previous || previous.block.isConnected) return;
+            const rendered = enhance();
+            const align = () => {
+              const selection = field.ownerDocument.getSelection();
+              if (!selection?.rangeCount || !selection.isCollapsed || !field.contains(selection.focusNode) || field !== field.ownerDocument.activeElement) return;
+              const caret = selection.getRangeAt(0).getBoundingClientRect();
+              if (caret.height && Math.abs(caret.top - previous.top) > 0.5) field.scrollTop += caret.top - previous.top;
+            };
+            cancelRestore();
+            queueMicrotask(align);
+            cancelRestore = restoreAfterEditorLayout(field, align, rendered);
+          };
+          for (const type of ['input', 'compositionend']) {
+            field.addEventListener(type, capture, true);
+            field.addEventListener(type, restore);
+          }
+          removeInputViewport = () => {
+            cancelRestore();
+            for (const type of ['input', 'compositionend']) {
+              field.removeEventListener(type, capture, true);
+              field.removeEventListener(type, restore);
+            }
+          };
+        }
         field.setAttribute('role', 'textbox'); field.setAttribute('aria-label', 'Markdown 正文'); field.setAttribute('aria-multiline', 'true'); field.setAttribute('spellcheck', 'false');
         field.addEventListener('scroll', updateActiveHeading, { passive: true });
         removeListEditing = installListEditing({ field, transact: mutate => {
@@ -814,7 +874,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
           isEnabled: () => propsRef.current.mode === 'edit',
           onMutate: mutate => documentTransaction(mutate),
         });
-        setReady(true); getHeadings(); enhance();
+        getHeadings(); enhance(); setReady(true);
       },
     });
     function checkOrSyncInlineSlash() {
@@ -876,6 +936,31 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       updateActiveStyle();
       if (slashAnchorRef.current) syncInlineSlash();
     };
+    // WKWebView can defer revealing successive empty paragraphs and then jump several lines.
+    function followFinalReturn(target: EventTarget | null) {
+      const field = instance.vditor.ir?.element;
+      if (!field || target !== field || !field.closest('.native-mac') || endScrollFrame) return;
+      const previousHeight = field.scrollHeight;
+      const previousTop = field.scrollTop;
+      if (previousHeight - field.clientHeight - previousTop > 1) return;
+      const selection = field.ownerDocument.getSelection();
+      const anchor = selection?.anchorNode;
+      if (!selection?.rangeCount || !selection.isCollapsed || !anchor || !field.lastElementChild?.contains(anchor)) return;
+      const block = (anchor.nodeType === Node.ELEMENT_NODE ? anchor as Element : anchor.parentElement)?.closest('p,li,h1,h2,h3,h4,h5,h6');
+      if (!block) return;
+      for (let node: Element | null = block; node && node !== field; node = node.parentElement) {
+        if (node.nextElementSibling) return;
+      }
+      const tail = selection.getRangeAt(0).cloneRange();
+      tail.setEnd(block, block.childNodes.length);
+      if (/[^\n\u200b]/u.test(tail.toString())) return;
+      endScrollFrame = requestAnimationFrame(() => {
+        endScrollFrame = 0;
+        if (field === field.ownerDocument.activeElement && field.scrollHeight > previousHeight && field.scrollTop >= previousTop - 1) {
+          field.scrollTop = field.scrollHeight - field.clientHeight;
+        }
+      });
+    }
     const nativeKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (!target || target.closest('.cm-editor,.editor-slash-menu,.editor-link-dialog,.editor-tools,.note-find-bar,[role=dialog]')) {
@@ -885,6 +970,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       if (imeState === 'composing' || imeState === 'swallow') {
         return;
       }
+      if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) followFinalReturn(event.target);
     };
     const focusIn = (event: FocusEvent) => {
       const target = event.target as HTMLElement | null;
@@ -897,6 +983,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       if (!target?.closest('.cm-editor') && imeGuard.current.shouldSuppressBeforeInput(event)) {
         return;
       }
+      if (event.inputType === 'insertParagraph' || event.inputType === 'insertLineBreak') followFinalReturn(event.target);
       historyIntent.current = event.inputType === 'historyUndo' ? 'undo' : event.inputType === 'historyRedo' ? 'redo' : undefined;
       if (!target?.closest('.cm-editor') && !/^history(?:Undo|Redo)$/.test(event.inputType)) commitCodeHistory();
 
@@ -933,6 +1020,8 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     document.addEventListener('selectionchange', selectionChange);
     return () => {
       clearTimeout(codeCollectTimer.current);
+      layoutScroll.current?.cancel();
+      cancelAnimationFrame(endScrollFrame);
       cancelAnimationFrame(scrollSpyFrame.current);
       disposed = true; alive.current = false; clearTimeout(timeout); cancelAnimationFrame(frame); observer.disconnect(); themeObserver.disconnect();
       document.removeEventListener('selectionchange', selectionChange);
@@ -947,6 +1036,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       sourceEditorRef.current?.destroy(); sourceEditorRef.current = null;
       disposeEditorCodeBlocks(mount);
       removeListEditing?.();
+      removeInputViewport?.();
       removeListClipboard?.();
       restoreUndo?.();
       if (editorRef.current === instance) { clearTimeout(instance.vditor.ir?.processTimeoutId); clearTimeout(instance.vditor.ir?.hlToolbarTimeoutId); instance.destroy(); editorRef.current = null; }
@@ -961,21 +1051,71 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     if (sourceEditorRef.current) { sourceEditorRef.current.setValue(props.markdown); }
   }, [props.markdown]);
 
-  useLayoutEffect(() => {
-    const prev = prevModeRef.current;
-    if (prev !== props.mode) {
-      scrollRatioRef.current = prev === 'source'
-        ? (sourceEditorRef.current?.getScrollRatio() ?? 0)
-        : elementScrollRatio(prev === 'read' ? readingRef.current : editorRef.current?.vditor.ir?.element);
+  function modeViewport(mode: EditorMode) {
+    if (mode === 'read') return readingRef.current;
+    if (mode === 'source') return sourceMountRef.current?.querySelector<HTMLElement>('.cm-scroller');
+    return editorRef.current?.vditor.ir?.element;
+  }
 
-      if (prev === 'source' && props.mode === 'edit' && editorRef.current) {
-        const nextVal = buffer.current.value;
-        editorRef.current.setValue(nextVal);
-        prepareLists(editorRef.current);
-        buffer.current.baseline(snapshotMarkdown(editorRef.current));
-        enhanceEditor(mountRef.current!, propsRef.current.documentId);
-      }
-      prevModeRef.current = props.mode;
+  function prepareModeChange() {
+    // The switch buttons and shortcuts call this while the old pane is still visible.
+    // A second switch during layout carries the original requested position forward.
+    const port = modeViewport(propsRef.current.mode);
+    if (!port?.clientHeight || layoutScroll.current?.purpose === 'mode') return;
+    const max = port.scrollHeight - port.clientHeight;
+    if (max <= 0) scrollRatioRef.current = 0;
+    else scrollRatioRef.current = max - port.scrollTop <= 1 ? 1 : Math.max(0, port.scrollTop / max);
+  }
+
+  function followLayout(port: HTMLElement, content: Iterable<Element>, purpose: 'mode' | 'find', align: () => void) {
+    layoutScroll.current?.cancel();
+    let lastTop = 0, lastHeight = 0;
+    function position() {
+      if (events.signal.aborted || !port.clientHeight) return;
+      align();
+      lastHeight = port.scrollHeight;
+      lastTop = port.scrollTop;
+    }
+    const observer = new ResizeObserver(position);
+    const events = new AbortController();
+    function cancel() {
+      events.abort();
+      observer.disconnect();
+      if (layoutScroll.current?.cancel === cancel) layoutScroll.current = null;
+    }
+    layoutScroll.current = { purpose, cancel };
+    const options = { capture: true, passive: true, signal: events.signal };
+    for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'beforeinput']) port.addEventListener(type, cancel, options);
+    port.addEventListener('scroll', () => {
+      // An outline jump or accessibility scroll can move the pane without a pointer event.
+      if (port.scrollHeight === lastHeight && Math.abs(port.scrollTop - lastTop) > 1) cancel();
+    }, { passive: true, signal: events.signal });
+    port.addEventListener('load', position, options);
+    observer.observe(port);
+    for (const element of content) observer.observe(element);
+    position();
+    return cancel;
+  }
+
+  function restoreModeScroll(port: HTMLElement, content: Iterable<Element>) {
+    const ratio = scrollRatioRef.current;
+    const cancel = followLayout(port, content, 'mode', () => {
+      port.scrollTop = ratio * (port.scrollHeight - port.clientHeight);
+    });
+    updateActiveHeading();
+    return cancel;
+  }
+
+  useLayoutEffect(() => {
+    const switched = prevModeRef.current !== props.mode;
+    if (props.mode === 'edit' && buffer.current.needsRender && editorRef.current) {
+      const editor = editorRef.current;
+      editor.setValue(buffer.current.value);
+      prepareLists(editor);
+      buffer.current.baseline(snapshotMarkdown(editor));
+      savedSelection.current = null;
+      enhanceEditor(mountRef.current!, propsRef.current.documentId);
+      getHeadings();
     }
 
     if (props.mode === 'source' && sourceMountRef.current) {
@@ -995,17 +1135,16 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       } else {
         sourceEditorRef.current.setValue(buffer.current.value);
       }
-      requestAnimationFrame(() => {
-        sourceEditorRef.current?.setScrollRatio(scrollRatioRef.current);
-        updateActiveHeading();
-      });
-    } else if (props.mode === 'edit') {
-      requestAnimationFrame(() => {
-        applyElementScrollRatio(editorRef.current?.vditor.ir?.element, scrollRatioRef.current);
-        updateActiveHeading();
-      });
     }
-  }, [props.mode]);
+    const port = modeViewport(props.mode);
+    if (!switched) return;
+    layoutScroll.current?.cancel();
+    if (!port) return;
+    prevModeRef.current = props.mode;
+    if (props.mode === 'read') return;
+    const resizable = props.mode === 'source' ? '.cm-content' : 'img,[data-type="code-block"],[data-type="html-block"],[data-type="math-block"]';
+    restoreModeScroll(port, port.querySelectorAll(resizable));
+  }, [props.mode, ready]);
 
   useEffect(() => {
     setSlash(null); setLinkDialog(null); setTableOpen(false); setFlow(null);
@@ -1014,14 +1153,21 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   }, [props.mode]);
   useEffect(() => {
     if (props.mode !== 'read' || !readingRef.current) return;
-    const page = document.createElement('div'); page.className = 'vditor-reset note-reading-content'; readingRef.current.replaceChildren(page);
+    const port = readingRef.current, page = document.createElement('div');
+    page.className = 'vditor-reset note-reading-content';
+    port.replaceChildren(page);
+    const cancel = restoreModeScroll(port, [page]);
     void renderReading(page, value, props.documentId, props.resolveAsset)
       .then(() => {
-        if (!page.isConnected || !readingRef.current) return;
-        applyElementScrollRatio(readingRef.current, scrollRatioRef.current);
+        if (propsRef.current.mode !== 'read' || port.firstElementChild !== page || !page.isConnected) return;
+        setReadingPage(page);
         updateActiveHeading();
       })
       .catch(error => { if (page.isConnected) propsRef.current.onError?.(`预览失败：${String(error)}`); });
+    return () => {
+      if (propsRef.current.mode === 'read') prepareModeChange();
+      cancel();
+    };
   }, [props.mode, value, ready]);
 
   function clearFindHighlights() {
@@ -1047,76 +1193,82 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     else CSS.highlights.delete('typepro-find-current');
   }
 
-  function focusFindTarget(target: DOMSearchTarget | undefined, focusEditor = false) {
-    if (!target) return;
-    if (target.collapsedCodeBlock) {
-      unfoldCodeBlock(target.collapsedCodeBlock, propsRef.current.documentId);
-    }
-    if (target.kind === 'code-widget' && mountRef.current) {
-      const cm = getBlockCodeEditor(mountRef.current, target.block);
-      cm?.selectRange(target.from, target.to, focusEditor);
-      target.block.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  function revealFindMatch(index: number) {
+    layoutScroll.current?.cancel();
+    if (props.mode === 'source') {
+      const match = findTextMatches(buffer.current.value, findQuery, findCaseSensitive)[index];
+      if (match) sourceEditorRef.current?.selectRange(match.start, match.end);
       return;
     }
-    if (target.kind === 'dom-range') {
-      const el = target.range.startContainer.nodeType === Node.ELEMENT_NODE
-        ? target.range.startContainer as HTMLElement
-        : target.range.startContainer.parentElement;
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      if (focusEditor) {
-        const sel = window.getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(target.range);
+    const target = findTargetsRef.current[index];
+    if (!target) return;
+    if (target.collapsedCodeBlock) unfoldCodeBlock(target.collapsedCodeBlock, props.documentId);
+    const scroller = modeViewport(props.mode);
+    if (!scroller) return;
+    const align = () => {
+      if (target.kind === 'code-widget') {
+        if (mountRef.current) getBlockCodeEditor(mountRef.current, target.block)?.selectRange(target.from, target.to);
+        return;
       }
-    }
+      const hit = [...target.range.getClientRects()].find(rect => rect.width && rect.height);
+      if (!hit) return;
+      const view = scroller.getBoundingClientRect();
+      const bar = rootRef.current?.querySelector('.note-find-bar')?.getBoundingClientRect();
+      const top = bar && hit.right > bar.left && hit.left < bar.right ? Math.max(view.top, bar.bottom) : view.top;
+      if (hit.top < top || hit.bottom > view.bottom) scroller.scrollTop += (hit.top + hit.bottom - top - view.bottom) / 2;
+    };
+    const images = scroller.querySelectorAll('img');
+    if (images.length) followLayout(scroller, images, 'find', align);
+    else align();
   }
 
   useEffect(() => {
     if (!findOpen || !findQuery) {
+      if (layoutScroll.current?.purpose === 'find') layoutScroll.current.cancel();
+      revealedFind.current = null;
       findTargetsRef.current = [];
       setFindTotal(0);
       setFindIndex(0);
       clearFindHighlights();
       return;
     }
-    if (props.mode === 'source') {
-      clearFindHighlights();
-      const matches = findTextMatches(buffer.current.value, findQuery, findCaseSensitive);
-      setFindTotal(matches.length);
-      const nextIdx = matches.length ? Math.min(findIndex, matches.length - 1) : 0;
-      setFindIndex(nextIdx);
-      return;
-    }
-    const container = props.mode === 'read' ? readingRef.current : editorRef.current?.vditor.ir?.element;
-    if (!container) return;
-    const targets = collectDOMMatches(
-      container,
-      findQuery,
-      findCaseSensitive,
-      props.mode === 'edit' && mountRef.current
-        ? block => getBlockCodeEditor(mountRef.current!, block)?.getValue()
-        : undefined,
-    );
+    if (props.mode === 'edit' && !ready) return;
+    if (props.mode === 'read' && (!readingPage || readingPage !== readingRef.current?.firstElementChild)) return;
+    const container = props.mode === 'read' ? readingPage : editorRef.current?.vditor.ir?.element;
+    const targets = props.mode !== 'source' && container ? collectDOMMatches(
+      container, findQuery, findCaseSensitive,
+      props.mode === 'edit' && mountRef.current ? block => getBlockCodeEditor(mountRef.current!, block)?.getValue() : undefined,
+    ) : [];
     findTargetsRef.current = targets;
-    setFindTotal(targets.length);
-    const nextIdx = targets.length ? Math.min(findIndex, targets.length - 1) : 0;
-    setFindIndex(nextIdx);
-    applyFindHighlights(targets, nextIdx);
-  }, [findOpen, findQuery, findCaseSensitive, props.mode, value]);
+    const total = props.mode === 'source' ? findTextMatches(buffer.current.value, findQuery, findCaseSensitive).length : targets.length;
+    const firstReveal = revealedFind.current?.query !== findQuery || revealedFind.current?.caseSensitive !== findCaseSensitive;
+    const index = firstReveal || !total ? 0 : Math.min(findIndex, total - 1);
+    setFindTotal(total);
+    setFindIndex(index);
+    applyFindHighlights(targets, index);
+    const fromHome = openingFind.current === findQuery && props.mode === 'edit';
+    if (fromHome) {
+      openingFind.current = undefined;
+      if (!total && findTextMatches(buffer.current.value, findQuery).length) {
+        props.onRequestFindSource?.();
+        return;
+      }
+    }
+    if (!total) {
+      if (layoutScroll.current?.purpose === 'find') layoutScroll.current.cancel();
+      revealedFind.current = null;
+    } else if (firstReveal) {
+      revealedFind.current = { query: findQuery, caseSensitive: findCaseSensitive };
+      revealFindMatch(index);
+    }
+  }, [findOpen, findQuery, findCaseSensitive, props.mode, value, ready, readingPage]);
 
   function stepFind(delta: 1 | -1) {
     if (!findTotal) return;
-    const nextIdx = (findIndex + delta + findTotal) % findTotal;
-    setFindIndex(nextIdx);
-    if (props.mode === 'source') {
-      const matches = findTextMatches(buffer.current.value, findQuery, findCaseSensitive);
-      const m = matches[nextIdx];
-      if (m) sourceEditorRef.current?.selectRange(m.start, m.end, false);
-      return;
-    }
-    const targets = findTargetsRef.current;
-    applyFindHighlights(targets, nextIdx);
-    focusFindTarget(targets[nextIdx], false);
+    const index = (findIndex + delta + findTotal) % findTotal;
+    setFindIndex(index);
+    applyFindHighlights(findTargetsRef.current, index);
+    revealFindMatch(index);
   }
 
   function replaceCurrentFind() {
@@ -1311,20 +1463,14 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       if (propsRef.current.mode === 'edit' && editorRef.current) {
         const checkbox = target.closest<HTMLInputElement>('li.vditor-task > input[type="checkbox"]');
         if (checkbox && mountRef.current?.contains(checkbox)) {
-          event.preventDefault();
-          event.stopPropagation();
-          const li = checkbox.closest<HTMLElement>('li');
-          if (li) {
-            runIRTransaction(editorRef.current.vditor, () => {
-              const nextChecked = !checkbox.checked;
-              checkbox.checked = nextChecked;
-              if (nextChecked) checkbox.setAttribute('checked', '');
-              else checkbox.removeAttribute('checked');
-              li.classList.toggle('vditor-task--done', nextChecked);
-              collect();
-              return true;
-            });
-          }
+          // Native activation has already toggled checked. Vditor expects the click and its ensuing input.
+          runIRTransaction(editorRef.current.vditor, () => {
+            if (checkbox.checked) checkbox.setAttribute('checked', 'checked');
+            else checkbox.removeAttribute('checked');
+            checkbox.parentElement!.classList.toggle('vditor-task--done', checkbox.checked);
+            collect();
+            return true;
+          });
           return;
         }
         const calloutInfo = target.closest<HTMLElement>('blockquote.callout > .callout-info');

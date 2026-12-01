@@ -164,7 +164,8 @@ export function plainTextFromMarkdown(markdown: string): string {
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
       .replace(/\|/g, ' ')
       .replace(/`([^`]*)`/g, '$1')
-      .replace(/(\*\*|__|~~|==|\*|_)/g, '')
+      // Underscore delimiters inside a word are literal text in Markdown.
+      .replace(/([\p{L}\p{N}\p{M}]_+)(?=[\p{L}\p{N}\p{M}])|_+|\*+|~~|==/gu, '$1')
       .trim();
 
     if (line) out.push(line);

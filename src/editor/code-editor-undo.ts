@@ -74,8 +74,8 @@ function captureUndoViewport(field: HTMLPreElement) {
   };
 }
 
-/** Images and CodeMirror can finish layout after the native restore returns. */
-function restoreUndoAfterLayout(field: HTMLPreElement, restore: (reveal: boolean) => void, rendered: void | Promise<void>) {
+/** Images and CodeMirror can finish layout after Vditor replaces a block. */
+export function restoreAfterEditorLayout(field: HTMLPreElement, restore: () => void, rendered: void | Promise<void>) {
   const document = field.ownerDocument, window = document.defaultView;
   if (!window?.requestAnimationFrame) return () => {};
   const selection = window.getSelection();
@@ -101,7 +101,7 @@ function restoreUndoAfterLayout(field: HTMLPreElement, restore: (reveal: boolean
         && current?.anchorNode === anchor && current?.anchorOffset === anchorOffset
         && current?.focusNode === focus && current?.focusOffset === focusOffset;
       cancel();
-      if (unchanged) restore(true);
+      if (unchanged) restore();
     });
   });
   return cancel;
@@ -128,7 +128,7 @@ export function installCodeUndoBridge(state: VditorState, onRestore: () => void 
     let changed = false, rendered: void | Promise<void> = undefined;
     try { apply.call(history, current); changed = field?.firstChild !== before; rendered = onRestore(); }
     finally { viewport?.(changed); }
-    if (changed && field && viewport) cancelViewportRestore = restoreUndoAfterLayout(field, viewport, rendered);
+    if (changed && field && viewport) cancelViewportRestore = restoreAfterEditorLayout(field, () => viewport(true), rendered);
   };
   history.undo = current => restoreHistory(current, undo);
   history.redo = current => restoreHistory(current, redo);

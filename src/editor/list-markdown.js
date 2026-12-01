@@ -245,10 +245,12 @@ export function hydrateListHtml(root, lute) {
       if (taskInput || protectedNodes.some(parent => parent.contains(node)) || !protectedHtml(node)) continue;
       protectedNodes.push(node);
       const value = token(source, 'TYPEPROLISTHTML');
-      const isBlock = /^(P|H[1-6]|DIV|SECTION|ARTICLE|ASIDE|DETAILS|FIGURE|VIDEO|AUDIO|IFRAME|SCRIPT|STYLE|PRE|BLOCKQUOTE|TABLE|HR)$/.test(node.tagName);
+      // Lute renders a sized image on its own list line as a block on the first edit.
+      const imageLine = node.matches('li > img:only-child, li > p > img:only-child') && !node.parentElement.textContent.trim();
+      const isBlock = imageLine || /^(P|H[1-6]|DIV|SECTION|ARTICLE|ASIDE|DETAILS|FIGURE|VIDEO|AUDIO|IFRAME|SCRIPT|STYLE|PRE|BLOCKQUOTE|TABLE|HR)$/.test(node.tagName);
       replacements.push({ value, html: node.outerHTML, block: isBlock });
       const placeholder = root.ownerDocument.createTextNode(value);
-      if (isBlock) { const paragraph = root.ownerDocument.createElement('p'); paragraph.append(placeholder); node.replaceWith(paragraph); }
+      if (isBlock && node.parentElement?.tagName !== 'P') { const paragraph = root.ownerDocument.createElement('p'); paragraph.append(placeholder); node.replaceWith(paragraph); }
       else node.replaceWith(placeholder);
     }
     const metadataTokens = [];

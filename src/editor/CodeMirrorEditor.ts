@@ -26,7 +26,6 @@ export interface CodeEditorHandle {
   undo(): boolean;
   redo(): boolean;
   getScrollRatio(): number;
-  setScrollRatio(ratio: number): void;
   selectRange(from: number, to: number, scrollIntoView?: boolean): void;
   replaceRange(from: number, to: number, insert: string, selectInserted?: boolean): void;
   getSelection(): string;
@@ -168,11 +167,6 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
       if (disposed) return 0;
       const max = view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight;
       return max > 0 ? Math.max(0, Math.min(1, view.scrollDOM.scrollTop / max)) : 0;
-    },
-    setScrollRatio(ratio) {
-      if (disposed) return;
-      const max = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight);
-      view.scrollDOM.scrollTop = Math.max(0, Math.min(1, ratio)) * max;
     },
     selectRange(from, to, scrollIntoView = true) {
       if (disposed) return;
