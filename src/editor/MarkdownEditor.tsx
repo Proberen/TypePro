@@ -18,7 +18,7 @@ import { applyBlockOperation } from './block-actions';
 import { installBlockControls, type BlockOperation } from './block-controls';
 import { installImageResizeControls } from './image-resize';
 import { installListEditing } from './list-editing.js';
-import { decorateLists, hydrateListHtml, stripListMetadata } from './list-markdown.js';
+import { decorateLists, hydrateListHtml, listIndent, setListIndent, stripListMetadata } from './list-markdown.js';
 import { decorateResizableImages, persistImageWidth } from './image-dimensions';
 import {
   codeBlockText,
@@ -141,6 +141,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   const scrollRatioRef = useRef(0);
   const prevModeRef = useRef<EditorMode>(props.mode);
   const slashAnchorRef = useRef<{ block: HTMLElement; node: Text; offset: number } | null>(null);
+  const composingIndentRef = useRef<number>(0);
   const scrollSpyFrame = useRef(0);
   const [value, setValue] = useState(props.markdown);
   const [ready, setReady] = useState(false);
@@ -1264,8 +1265,48 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   }
 
   return <div ref={rootRef} className={`markdown-editor mode-${props.mode}`} data-theme={props.theme || 'light'} data-document-id={props.documentId}
-    onCompositionStartCapture={event => { if (!(event.target as HTMLElement).closest('.cm-editor')) { commitCodeHistory(); imeGuard.current.onCompositionStart(); } }}
-    onCompositionEndCapture={event => { if ((event.target as HTMLElement).closest('.cm-editor')) return; imeGuard.current.onCompositionEnd(event.timeStamp); requestAnimationFrame(() => { if (alive.current && propsRef.current.mode === 'edit') { collect(); const field = editorRef.current?.vditor.ir?.element; if (field) { const scroller = field.closest<HTMLElement>('.vditor-ir') || field; const sel = window.getSelection(); if (sel?.rangeCount && sel.isCollapsed && field.contains(sel.anchorNode)) { const r = sel.getRangeAt(0).getClientRects()[0]; const box = scroller.getBoundingClientRect(); if (r && r.bottom > box.bottom - 56) scroller.scrollTop += r.bottom - (box.bottom - 56); } } } }); }}
+    onCompositionStartCapture={event => {
+      if ((event.target as HTMLElement).closest('.cm-editor')) return;
+      commitCodeHistory();
+      imeGuard.current.onCompositionStart();
+      const field = editorRef.current?.vditor.ir?.element;
+      const sel = window.getSelection();
+      const anchor = sel?.anchorNode;
+      const item = anchor && field?.contains(anchor)
+        ? (anchor.nodeType === Node.ELEMENT_NODE ? anchor as HTMLElement : anchor.parentElement)?.closest<HTMLElement>('li,p[data-block]')
+        : null;
+      composingIndentRef.current = item ? listIndent(item) : 0;
+    }}
+    onCompositionEndCapture={event => {
+      if ((event.target as HTMLElement).closest('.cm-editor')) return;
+      imeGuard.current.onCompositionEnd(event.timeStamp);
+      const savedIndent = composingIndentRef.current;
+      composingIndentRef.current = 0;
+      requestAnimationFrame(() => {
+        if (!alive.current || propsRef.current.mode !== 'edit') return;
+        const field = editorRef.current?.vditor.ir?.element;
+        if (field && savedIndent > 0) {
+          const sel = window.getSelection();
+          const anchor = sel?.anchorNode;
+          const item = anchor && field.contains(anchor)
+            ? (anchor.nodeType === Node.ELEMENT_NODE ? anchor as HTMLElement : anchor.parentElement)?.closest<HTMLElement>('li,p[data-block]')
+            : null;
+          if (item && listIndent(item) < savedIndent) {
+            setListIndent(item, savedIndent);
+          }
+        }
+        collect();
+        if (field) {
+          const scroller = field.closest<HTMLElement>('.vditor-ir') || field;
+          const sel = window.getSelection();
+          if (sel?.rangeCount && sel.isCollapsed && field.contains(sel.anchorNode)) {
+            const r = sel.getRangeAt(0).getClientRects()[0];
+            const box = scroller.getBoundingClientRect();
+            if (r && r.bottom > box.bottom - 56) scroller.scrollTop += r.bottom - (box.bottom - 56);
+          }
+        }
+      });
+    }}
     onKeyUpCapture={event => { if (!(event.target as HTMLElement).closest('.cm-editor')) imeGuard.current.onKeyUp(event.nativeEvent); }}
     onPointerDownCapture={() => { imeGuard.current.onPointerDown(); }}
     onBlurCapture={event => { if (!rootRef.current?.contains(event.relatedTarget as Node | null)) imeGuard.current.onBlur(); }}

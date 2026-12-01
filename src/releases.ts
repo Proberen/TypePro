@@ -5,6 +5,12 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.4",
+    changes: [
+      "修复无序/有序列表首项 Tab 缩进后回车进入第二项、使用中文输入法输入时缩进自动回退的问题。",
+    ],
+  },
+  {
     version: "1.8.3",
     changes: [
       "修复正文最后一行回车换行或继续输入时页面未自动跟随滚动到新行的问题，并同步修复大纲滚动跟随。",
