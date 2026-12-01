@@ -5,6 +5,12 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.1",
+    changes: [
+      "修复正文居中行宽下编辑页面右侧出现多余内层滚动条的问题，保持单层轻量隐形滚动条。",
+    ],
+  },
+  {
     version: "1.8.0",
     changes: [
       "修复中文输入法确认候选词时误换行或误提交的问题，改善格式调整与任务勾选的撤销体验。",
