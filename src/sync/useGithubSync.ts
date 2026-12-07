@@ -40,12 +40,13 @@ export async function synchronizeGithubWorkspace(
     const current = getOptions().current.current;
     if (!current) throw new Error("笔记尚未加载");
     const captured = toSyncWorkspace(current);
-    const merged = await mergeWorkspaces(remote.base ? toSyncWorkspace(remote.base) : null, captured, remote.remote ? toSyncWorkspace(remote.remote) : null);
+    const remoteWorkspace = remote.remote && toSyncWorkspace(remote.remote);
+    const merged = await mergeWorkspaces(remote.base ? toSyncWorkspace(remote.base) : null, captured, remoteWorkspace);
     check();
     let publication: NativePublication;
     try {
       // An unchanged remote snapshot needs no new Git commit.
-      publication = remote.remote && equal(merged.workspace, toSyncWorkspace(remote.remote))
+      publication = remote.remote && remoteWorkspace && equal(merged.workspace, remoteWorkspace)
         ? { head: remote.head, snapshot: remote.remote }
         : await api.publish(remote.head, merged.workspace);
     } catch (error) {
@@ -54,13 +55,14 @@ export async function synchronizeGithubWorkspace(
     }
     check();
     let conflicts = merged.conflicts;
+    const publishedWorkspace = publication.snapshot === remote.remote && remoteWorkspace ? remoteWorkspace : toSyncWorkspace(publication.snapshot);
     // Typing and plugin writes can happen while publication or merge awaits.
     for (;;) {
       getOptions().collect();
       const latest: Workspace | null = getOptions().current.current;
       if (!latest) throw new Error("笔记尚未加载");
       const local = toSyncWorkspace(latest);
-      const reconciled = await mergeWorkspaces(captured, local, toSyncWorkspace(publication.snapshot));
+      const reconciled = await mergeWorkspaces(captured, local, publishedWorkspace);
       check();
       // Collect debounced editor changes before comparing references as well.
       getOptions().collect();
@@ -228,10 +230,6 @@ export function useGithubSync(options: GithubSyncOptions): { state: GithubSyncSt
     }); },
     onOpenRegistration: () => { void openLink("https://github.com/settings/apps/new").catch(fail); },
   };
-  const callbacksRef = useRef(callbacks);
-  callbacksRef.current = callbacks;
-
-
   actions.current = {
     initialize: async () => {
       const generation = session.current;
@@ -245,7 +243,7 @@ export function useGithubSync(options: GithubSyncOptions): { state: GithubSyncSt
       } catch (error) { if (active(generation)) fail(error); }
       finally { if (active(generation)) { running.current = false; patch({ busy: false }); } }
     },
-    synchronize: () => { if (stateRef.current.phase === "connected" && stateRef.current.intervalMinutes > 0) callbacksRef.current.onSync(); },
+    synchronize: () => { if (stateRef.current.phase === "connected" && stateRef.current.intervalMinutes > 0) callbacks.onSync(); },
     saveSettings: () => { if (!running.current) void exclusive(saveSettings); },
   };
   useEffect(() => {

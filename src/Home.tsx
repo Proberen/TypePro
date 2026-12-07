@@ -1,6 +1,6 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowDownUp, CheckCircle2, ChevronRight, FileText, GitBranch, MoreHorizontal, Notebook, Palette, Plus, Search } from "lucide-react";
-import type { Notebook as NotebookData } from "./lib/types";
+import type { IndexedNotebook, Notebook as NotebookData } from "./lib/types";
 import { createIMEGuard } from "./editor/ime-guard";
 import { native } from "./lib/bridge";
 import { readRecentDocuments } from "./lib/recent";
@@ -9,7 +9,8 @@ import { NotebookCover } from "./CoverPicker";
 import "./appearance.css";
 
 export interface HomeProps {
-  notebooks: NotebookData[];
+  notebooks: IndexedNotebook[];
+  searchable: NotebookData[] | undefined;
   onOpen: (bookId: string, docId?: string, bodyTerm?: string) => void;
   onCreate: () => void;
   onMenu: (bookId: string, anchor: HTMLElement) => void;
@@ -34,12 +35,13 @@ function dateLabel(value?: string, short = false) {
   return day ? `${day}${short ? "" : ` ${time}`}` : date.toLocaleDateString("zh-CN", { ...(date.getFullYear() === today.getFullYear() ? {} : { year: "numeric" }), month: "long", day: "numeric" });
 }
 
-export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onTransfer, onSync, syncLabel, onMore, extensions, actions }: HomeProps) {
+export default function Home({ notebooks, searchable, onOpen, onCreate, onMenu, onTheme, onTransfer, onSync, syncLabel, onMore, extensions, actions }: HomeProps) {
   const [search, setSearch] = useState("");
   const searchInput = useRef<HTMLInputElement>(null);
   const imeGuard = useRef(createIMEGuard());
   const query = search.trim().toLocaleLowerCase();
-  const hits = query ? searchWorkspaceDocuments(notebooks, search) : [];
+  const hits = query && searchable ? searchWorkspaceDocuments(searchable, search) : [];
+  const submitWhenReady = useRef(false);
   const hitBookIds = new Set(hits.map(hit => hit.book.id));
   const books = notebooks.filter(book =>
     !query || hitBookIds.has(book.id) || [book.name, ...book.documents.map(doc => doc.title)].join(" ").toLocaleLowerCase().includes(query)
@@ -50,6 +52,18 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
     return document ? [{ ...document, openedAt: entry.openedAt }] : [];
   }).slice(0, 2);
 
+  function openFirstResult() {
+    const first = hits[0];
+    if (first) onOpen(first.book.id, first.doc.id, first.bodyTerm);
+    else if (books.length) onOpen(books[0].id);
+  }
+
+  useEffect(() => {
+    if (!searchable || !submitWhenReady.current) return;
+    submitWhenReady.current = false;
+    if (searchInput.current !== document.activeElement) return;
+    openFirstResult();
+  });
   return <main className="tp-home">
     <header className="tp-home-header" data-tauri-drag-region={native && !/Android/i.test(navigator.userAgent) ? "deep" : undefined}>
       <span className="tp-brand"><img src="/typepro-logo.png" alt="" /><span>TypePro</span></span>
@@ -71,15 +85,15 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
             placeholder="搜索笔记或正文内容"
             aria-label="搜索笔记或正文内容"
             value={search}
-            onChange={event => setSearch(event.target.value)}
+            onChange={event => { submitWhenReady.current = false; setSearch(event.target.value); }}
             onCompositionStart={() => imeGuard.current.onCompositionStart()}
             onCompositionEnd={event => imeGuard.current.onCompositionEnd(event.timeStamp)}
             onKeyUp={event => imeGuard.current.onKeyUp(event.nativeEvent)}
             onBlur={() => imeGuard.current.onBlur()}
             onKeyDown={event => {
               if (imeGuard.current.handleKeyDown(event.nativeEvent) !== "allow" || event.key !== "Enter") return;
-              if (hits.length) { event.preventDefault(); onOpen(hits[0].book.id, hits[0].doc.id, hits[0].bodyTerm); }
-              else if (books.length) { event.preventDefault(); onOpen(books[0].id); }
+              if (!searchable) { event.preventDefault(); submitWhenReady.current = true; return; }
+              if (hits.length || books.length) { event.preventDefault(); openFirstResult(); }
             }}
           /><kbd>搜索</kbd></label>
           {query && hits.length > 0 && <div className="tp-search-hits" role="list" aria-label="匹配的文档">
@@ -92,7 +106,7 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
               <ChevronRight aria-hidden="true" />
             </button>)}
           </div>}
-          {books.length ? <>
+          {query && !searchable ? <p role="status">正在载入正文以搜索…</p> : books.length ? <>
             <div className="tp-books-list">{books.map(book => {
               const updated = book.documents.reduce((last, doc) => doc.updatedAt > last ? doc.updatedAt : last, "");
               return <article className="tp-book-row" role="button" tabIndex={0} aria-label={`打开 ${book.name}`} key={book.id} onClick={() => onOpen(book.id)} onKeyDown={event => {
@@ -112,6 +126,6 @@ export default function Home({ notebooks, onOpen, onCreate, onMenu, onTheme, onT
         </> : <section className="tp-empty"><div className="tp-empty-mark"><Notebook /></div><h2>从第一本笔记开始</h2><p>为想法留一个地方。</p><button className="tp-button tp-primary" type="button" onClick={onCreate}><Plus />新建笔记</button><button className="tp-button tp-ghost tp-small" type="button" onClick={onTransfer}>导入已有笔记</button></section>}
       </div>
     </div>
-    <footer className="tp-home-status"><CheckCircle2 aria-hidden="true" />本地保存</footer>
+    <footer className="tp-home-status"><CheckCircle2 aria-hidden="true" />{searchable ? "本地保存" : "正在载入正文…"}</footer>
   </main>;
 }

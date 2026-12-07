@@ -39,6 +39,16 @@ class Field {
   }
 }
 
+test('an ordinary keydown does not clone the document when native history skips recording', () => {
+  const field = new Field('<p>编辑</p>');
+  const history = new NativeUndo();
+  const state = { currentMode: 'ir', ir: { element: field }, undo: history };
+  const restore = installCodeUndoBridge(state, () => {});
+  field.cloneNode = () => assert.fail('unused snapshot');
+  history.recordFirstPosition(state, { key: 'a' });
+  restore();
+});
+
 test('native document undo/redo and independent code undo/redo can alternate without losing either edit', () => {
   let codeState = createCodeEditorState('const value = 1;');
   const code = { get state() { return codeState; }, dispatch(transaction) { codeState = transaction.state; syncCode(); } };

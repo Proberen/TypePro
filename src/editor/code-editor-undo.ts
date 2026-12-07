@@ -114,9 +114,12 @@ export function installCodeUndoBridge(state: VditorState, onRestore: () => void 
   const first = history.recordFirstPosition;
   const undo = history.undo;
   const redo = history.redo;
-  const canonicalState = (current: VditorState): VditorState => current.currentMode === 'ir'
-    ? { ...current, ir: { ...current.ir!, element: canonicalUndoField(current.ir!.element) } }
-    : current;
+  const canonicalState = (current: VditorState): VditorState => {
+    if (current.currentMode !== 'ir') return current;
+    let snapshot: HTMLPreElement | undefined;
+    // recordFirstPosition runs on ordinary keydowns but usually returns without reading the field.
+    return { ...current, ir: { ...current.ir!, get element() { return snapshot ??= canonicalUndoField(current.ir!.element); } } };
+  };
   history.addToUndoStack = current => add.call(history, canonicalState(current));
   history.recordFirstPosition = (current, event) => first.call(history, canonicalState(current), event);
   let cancelViewportRestore = () => {};

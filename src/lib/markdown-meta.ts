@@ -29,37 +29,34 @@ function parseFrontMatter(lines: string[]): { endIndex: number; titleLineIndex: 
   return { endIndex: 0, titleLineIndex: -1, titleValue: '' };
 }
 
-function fenceDelimiter(line: string): { char: string; len: number } | null {
-  const match = line.match(/^ {0,3}(`{3,}|~{3,})/);
-  if (!match) return null;
-  return { char: match[1][0], len: match[1].length };
+function nextFence(line: string, open: string | null): string | null {
+  if (!open) return /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] ?? null;
+  const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line)?.[1];
+  return closing?.startsWith(open) ? null : open;
+}
+
+function headingTitle(line: string): string | undefined {
+  const match = /^ {0,3}#\s+([^\r\n]+)$/.exec(line);
+  return match ? stripInlineDecorations(match[1].replace(/\s+#+\s*$/, '')) : undefined;
 }
 
 export function extractDocumentTitle(markdown: string, fallback: string): string {
+  // Most notes start with their title. Avoid splitting the entire body on each edit.
+  const newline = markdown.indexOf('\n');
+  const first = headingTitle(newline === -1 ? markdown : markdown.slice(0, newline).replace(/\r$/, ''));
+  if (first) return first;
   const lines = markdown.split(/\r?\n/);
   const fm = parseFrontMatter(lines);
-  let fence: { char: string; len: number } | null = null;
+  let fence: string | null = null;
 
   for (let i = fm.endIndex; i < lines.length; i++) {
     const line = lines[i];
-    if (fence) {
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
-        fence = null;
-      }
-      continue;
-    }
-    const open = fenceDelimiter(line);
-    if (open) {
-      fence = open;
-      continue;
-    }
+    const previousFence = fence;
+    fence = nextFence(line, fence);
+    if (previousFence || fence) continue;
 
-    const atx = line.match(/^ {0,3}#\s+([^\r\n]+)$/);
-    if (atx) {
-      const cleaned = stripInlineDecorations(atx[1].replace(/\s+#+\s*$/, ''));
-      if (cleaned) return cleaned;
-    }
+    const title = headingTitle(line);
+    if (title) return title;
 
     if (i + 1 < lines.length && /^ {0,3}=+\s*$/.test(lines[i + 1])) {
       const candidate = stripInlineDecorations(line);
@@ -90,26 +87,16 @@ export function renameDocumentTitle(markdown: string, previousTitle: string, nex
     changed = true;
   }
 
-  let fence: { char: string; len: number } | null = null;
+  let fence: string | null = null;
   for (let i = fm.endIndex; i < lines.length; i++) {
     const line = lines[i];
-    if (fence) {
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
-        fence = null;
-      }
-      continue;
-    }
-    const open = fenceDelimiter(line);
-    if (open) {
-      fence = open;
-      continue;
-    }
+    const previousFence = fence;
+    fence = nextFence(line, fence);
+    if (previousFence || fence) continue;
 
-    const atx = line.match(/^ {0,3}#\s+([^\r\n]+)$/);
-    if (atx) {
-      const cleaned = stripInlineDecorations(atx[1].replace(/\s+#+\s*$/, ''));
-      if (cleaned === prev) {
+    const title = headingTitle(line);
+    if (title !== undefined) {
+      if (title === prev) {
         lines[i] = `# ${next}`;
         changed = true;
       }
@@ -125,23 +112,14 @@ export function plainTextFromMarkdown(markdown: string): string {
   const lines = markdown.split(/\r?\n/);
   const fm = parseFrontMatter(lines);
   const out: string[] = [];
-  let fence: { char: string; len: number } | null = null;
+  let fence: string | null = null;
 
   for (let i = fm.endIndex; i < lines.length; i++) {
     let line = lines[i];
-    if (fence) {
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
-        fence = null;
-        continue;
-      }
-      out.push(line);
-      continue;
-    }
-
-    const open = fenceDelimiter(line);
-    if (open) {
-      fence = open;
+    const previousFence = fence;
+    fence = nextFence(line, fence);
+    if (previousFence || fence) {
+      if (previousFence && fence) out.push(line);
       continue;
     }
 

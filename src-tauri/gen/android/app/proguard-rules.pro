@@ -23,4 +23,4 @@
 -keep class com.localnotes.notebook.TransferPlugin { *; }
 -keep class com.localnotes.notebook.TransferArgs { *; }
 -keep class com.localnotes.notebook.GithubSecretsPlugin { *; }
--keep class com.localnotes.notebook.GithubSecretArgs { *; }
+-keep class com.localnotes.notebook.SecretArgs { *; }

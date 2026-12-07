@@ -2,20 +2,20 @@ mod github;
 mod app_updates;
 mod app_downloads;
 mod app_installer;
-mod github_secrets;
+mod device_secrets;
 mod plugin_market;
 mod storage;
 mod transfer;
 mod plugin_services;
-mod plugin_secrets;
+use device_secrets::{Credential, Credentials, DeviceSecret};
 use github::{
     Authorization, AuthorizationPoll, Github, GithubStatus, PublishResult, ReadRemoteResult,
     RepositoryPreparation, SyncSnapshot, SyncWorkspace,
 };
-use std::sync::Mutex;
-use storage::{Asset, NotebookLocation, Storage, TransferFile, Workspace};
+use std::sync::RwLock;
+use storage::{Asset, Document, NotebookLocation, Storage, TransferFile, Workspace};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
-struct Store(Mutex<Storage>);
+struct Store(RwLock<Storage>);
 // Optional sync initialization must never prevent access to local notebooks.
 struct GithubService(Result<Github, String>);
 struct PluginMarketService(Result<plugin_market::Market, String>);
@@ -37,13 +37,55 @@ fn access<T>(
     }
     let store = state
         .0
-        .lock()
+        .write()
         .map_err(|_| "存储暂时不可用，请重启应用".to_string())?;
     op(&store)
 }
+// A selected document can be read alongside the cold-start scan. Recovery and all
+// mutations still take the exclusive lock, so readers never see half a save.
+fn read_access<T>(
+    window: &WebviewWindow,
+    state: &State<'_, Store>,
+    op: impl FnOnce(&Storage) -> Response<T>,
+) -> Response<T> {
+    if window.label() != "main" {
+        return Err("窗口无权访问笔记".into());
+    }
+    let reader = state.0.read().map_err(|_| "存储暂时不可用，请重启应用")?;
+    if !reader.needs_recovery() {
+        return op(&reader);
+    }
+    drop(reader);
+    access(window, state, |store| {
+        store.recover()?;
+        op(store)
+    })
+}
 #[tauri::command]
-async fn load_workspace(window: WebviewWindow, state: State<'_, Store>) -> Response<Workspace> {
-    access(&window, &state, Storage::load)
+async fn load_workspace(
+    window: WebviewWindow,
+    on_catalog: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Response<Workspace> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_access(&window, &window.state(), |store| {
+            store.load_indexed(|books| {
+                if let Some(channel) = on_catalog {
+                    // The catalog is an early paint hint. A missed notification must
+                    // not prevent delivery of the complete, verified workspace.
+                    let _ = channel.channel_on(window.as_ref().clone()).send(books);
+                }
+            })
+        })
+    }).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn preview_document(
+    window: WebviewWindow,
+    state: State<'_, Store>,
+    notebook_id: String,
+    document_id: String,
+) -> Response<Document> {
+    read_access(&window, &state, |store| store.preview_document(&notebook_id, &document_id))
 }
 #[tauri::command]
 async fn save_workspace(
@@ -102,7 +144,7 @@ async fn resolve_asset(
     state: State<'_, Store>,
     path: String,
 ) -> Response<String> {
-    access(&window, &state, |s| s.resolve_asset(&path))
+    read_access(&window, &state, |s| s.resolve_asset(&path))
 }
 #[tauri::command]
 async fn get_storage_path(window: WebviewWindow, state: State<'_, Store>) -> Response<String> {
@@ -341,8 +383,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(transfer::init())
         .plugin(app_installer::init())
-        .plugin(github_secrets::init())
-        .plugin(plugin_secrets::init())
+        .plugin(Credentials::init())
+        .plugin(Credential::init())
         .manage(plugin_services::PluginServices::new())
         .setup(|app| {
             let data = app.path().app_data_dir()?;
@@ -355,7 +397,7 @@ pub fn run() {
             app.manage(AppDownloadService(downloads));
             let root = data.join("workspace");
             std::fs::create_dir_all(&root)?;
-            app.manage(Store(Mutex::new(Storage::new(root))));
+            app.manage(Store(RwLock::new(Storage::new(root))));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -385,6 +427,7 @@ pub fn run() {
             github_checkpoint,
             github_disconnect,
             load_workspace,
+            preview_document,
             save_workspace,
             import_bundle,
             export_bundle,

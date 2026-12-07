@@ -1,5 +1,15 @@
 # 构建记录
 
+## Mac 自动化测试的凭据隔离
+
+macOS 的原生库单元测试默认使用进程内的模拟凭据。生成供窗口自动化使用的原生程序时，在隔离副本的构建环境设置 `TYPEPRO_NATIVE_QA=1`。此命令适用于已获本地构建授权的隔离副本。
+
+```sh
+TYPEPRO_NATIVE_QA=1 cargo build --locked --offline --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+```
+
+测试程序启动时，GitHub 状态查询和插件凭据读写都使用内存。每次退出后测试凭据即清空。临时笔记仍需使用单独的数据目录。普通构建继续使用原有系统钥匙串，发布配置会拒绝测试模式。
+
 ## TypePro 交付约定
 
 用户于 2026-10-23 明确要求：TypePro 每次代码落地默认包含必要验收、Apple Silicon DMG 与 Android APK 打包、源码和安装包发布至本仓库 Releases，无需逐次重复确认构建。该约定仅适用于 TypePro；插件仍独立发布。发布后逐项核对公开下载文件的大小与 SHA-256，再清理已上传的本地安装包、源码 ZIP 与应用构建缓存，保留源码、原型、验收记录、签名备份、密钥及 NAS 镜像。

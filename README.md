@@ -155,9 +155,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 | 独立插件仓库 `plugins/*/source/` | 打卡与 AI 的业务、界面、数据迁移及依赖 |
 | `src-tauri/src/` | 本地文件、恢复日志、导入导出、平台桥接 |
 | `src-tauri/src/github/` | GitHub 设备授权、专用私库校验、Git 数据接口与同步基线 |
-| `src-tauri/src/github_secrets.rs` | macOS 钥匙串与 Android 安全凭据桥接 |
+| `src-tauri/src/device_secrets.rs` | macOS 钥匙串与 Android 安全凭据桥接 |
 | `src-tauri/src/plugin_market.rs` | 固定公开目录、Release 下载、大小与 SHA-256 校验 |
-| `src-tauri/src/plugin_services.rs`、`src-tauri/src/plugin_secrets.rs` | 通用 HTTPS、原始流传输、取消和插件隔离的设备凭据 |
+| `src-tauri/src/plugin_services.rs` | 通用 HTTPS、原始流传输、取消和插件隔离的设备凭据 |
 | `src-tauri/gen/android/` | Android 原生工程 |
 | `docs/GITHUB.md`、`docs/CONTRACT.md` | GitHub 使用与限制、共享数据及原生接口契约 |
 | `docs/MARKET.md`、`docs/PLUGINS.md` | 插件发布、市场使用和插件 API |

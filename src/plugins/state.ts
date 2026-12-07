@@ -157,6 +157,11 @@ export function getPluginData(state: ExtensionState | undefined, pluginId: strin
   const entry = state?.entries.find(item => item.pluginId === pluginId && item.key === key);
   return entry && !entry.deleted ? json(entry.value) : undefined;
 }
+export function listPluginData(state: ExtensionState | undefined, pluginId: string, prefix: string) {
+  const entries = (state?.entries ?? []).filter(entry => entry.pluginId === pluginId && !entry.deleted && entry.key.startsWith(prefix));
+  if (entries.length) identifier(pluginId, ID);
+  return entries.map(entry => ({ key: identifier(entry.key, KEY), value: json(entry.value) }));
+}
 export function putPluginData(state: ExtensionState | undefined, pluginId: string, key: string, value: JsonValue): ExtensionState {
   const normalized = normalizeExtensions(state), previous = normalized.entries.find(item => item.pluginId === pluginId && item.key === key);
   const data = json(value);

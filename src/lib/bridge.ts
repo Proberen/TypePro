@@ -1,8 +1,8 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readFile, writeFile } from "@tauri-apps/plugin-fs";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { TransferFile, Workspace } from "./types";
+import type { IndexedNotebook, TransferFile, Workspace } from "./types";
 
 export const native = isTauri();
 export async function command<T>(
@@ -16,7 +16,8 @@ export async function command<T>(
   }
   throw new Error("请通过 TypePro 应用打开。");
 }
-export const loadWorkspace = () => command<Workspace>("load_workspace");
+export const loadWorkspace = (onCatalog?: (books: IndexedNotebook[]) => void) =>
+  command<Workspace>("load_workspace", native && onCatalog ? { onCatalog: new Channel(onCatalog) } : undefined);
 export const saveWorkspace = (workspace: Workspace) =>
   command<void>("save_workspace", { workspace });
 

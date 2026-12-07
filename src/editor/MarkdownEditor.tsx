@@ -196,19 +196,26 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     historyIntent.current = undefined;
     getHeadings();
   }
-  function collect() {
+  function collect(inputMarkdown?: string) {
     clearTimeout(codeCollectTimer.current);
     const editor = editorRef.current;
     if (!imeGuard.current.isComposing && editor && propsRef.current.mode === 'edit') {
-      prepareLists(editor);
-      if (buffer.current.accept(snapshotMarkdown(editor))) publish();
+      const preparedLists = prepareLists(editor);
+      // Vditor already serialized ordinary IR images and code from their source markers.
+      // Raw HTML, TypePro decorations and unwrapped images need the canonical snapshot.
+      const markdown = inputMarkdown !== undefined && !preparedLists && !inputMarkdown.includes('data:image/')
+        && !editor.vditor.ir!.element.querySelector('blockquote.callout,.note-inline-style,.note-image-preview,.note-code-preview:not([data-render="1"]),img[data-note-asset]:not([data-type="img"] > img)')
+        ? inputMarkdown : snapshotMarkdown(editor);
+      if (buffer.current.accept(markdown)) publish();
     }
     return buffer.current.value;
   }
   function prepareLists(editor: Vditor) {
     const field = editor.vditor.ir!.element;
+    if (!field.querySelector('ol[type="a"],[data-typepro-indent],[data-type="html-inline"],[data-type="html-block"],.note-list-marker')) return false;
     hydrateListHtml(field, editor.vditor.lute);
     decorateLists(field);
+    return true;
   }
   function commitCodeHistory() {
     const editor = editorRef.current;
@@ -751,19 +758,20 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
     const timeout = window.setTimeout(() => { if (!editorRef.current && !disposed) propsRef.current.onError?.('编辑组件加载失败，请重新打开文档'); }, 15_000);
     const instance = new Vditor(mount, {
-      cdn: EDITOR_ASSETS, lang: 'zh_CN', mode: 'ir', icon: undefined, value: buffer.current.value,
+      // The async after hook loads the latest buffer and records the initial undo snapshot.
+      cdn: EDITOR_ASSETS, lang: 'zh_CN', mode: 'ir', icon: undefined,
       height: '100%', minHeight: 240, placeholder: '输入 / 插入内容', cache: { enable: false }, undoDelay: 150,
       toolbar: ['bold', 'headings', 'check', 'link', 'italic', 'strike', 'inline-code', 'list', 'ordered-list', 'quote', 'code', 'table', 'undo', 'redo'],
       toolbarConfig: { hide: true }, resize: { enable: false }, counter: { enable: false }, outline: { enable: false, position: 'right' },
       hint: { emoji: {}, emojiPath: `${EDITOR_ASSETS}/dist/images/emoji` }, link: { isOpen: false }, image: { isPreview: false },
       preview: { delay: 150, maxWidth: 720, markdown: MARKDOWN_OPTIONS, math: { engine: 'KaTeX', inlineDigit: true }, hljs: { enable: true, style: 'github' }, theme: { current: 'light', path: `${EDITOR_ASSETS}/dist/css/content-theme` }, render: { media: { enable: false } }, actions: [] },
-      input: () => {
+      input: markdown => {
         if (!disposed && !imeGuard.current.isComposing) {
-          collect();
+          collect(markdown);
           checkOrSyncInlineSlash();
         }
       },
-      blur: () => { if (!disposed) collect(); },
+      blur: markdown => { if (!disposed) collect(markdown); },
       after: () => {
         clearTimeout(timeout);
         if (disposed) { instance.destroy(); return; }

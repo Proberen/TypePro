@@ -1,5 +1,5 @@
 //! Generic, permission-scoped plugin transport. Protocols and business logic live in plugins.
-use crate::plugin_secrets::{self, Credential};
+use crate::device_secrets::{Credential, DeviceSecret};
 use reqwest::{header::{HeaderMap, HeaderName, HeaderValue}, Client, Method, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -217,7 +217,7 @@ pub fn plugin_secret_configure(
     if key.trim().is_empty() || key.len() > 8192 || !key.bytes().all(|byte| (32..=126).contains(&byte)) {
         return Err(error("INVALID_ARGUMENT", "凭据不能为空，且不能包含控制字符或超过 8192 字节"));
     }
-    plugin_secrets::save(&app, &account(&session.plugin_id, &id)?, &Credential { origin, key })
+    Credential { origin, key }.save(&app, &account(&session.plugin_id, &id)?)
         .map_err(|message| error("INTERNAL_ERROR", message))
 }
 
@@ -234,7 +234,7 @@ pub fn plugin_secret_status(
     let session = service.session(&session_id)?;
     let origin = canonical_origin(&origin)?;
     check_origin(&session, &origin)?;
-    Ok(plugin_secrets::load(&app, &account(&session.plugin_id, &id)?)
+    Ok(Credential::load(&app, &account(&session.plugin_id, &id)?)
         .map_err(|message| error("INTERNAL_ERROR", message))?
         .is_some_and(|value| value.origin == origin))
 }
@@ -249,7 +249,7 @@ pub fn plugin_secret_remove(
 ) -> Result<()> {
     access(&window)?;
     let session = service.session(&session_id)?;
-    plugin_secrets::remove(&app, &account(&session.plugin_id, &id)?)
+    Credential::remove(&app, &account(&session.plugin_id, &id)?)
         .map_err(|message| error("INTERNAL_ERROR", message))
 }
 
@@ -308,7 +308,7 @@ fn prepare_request(app: &AppHandle, client: Client, session: &Session, request: 
         headers.insert(name, HeaderValue::from_str(&value).map_err(|_| error("INVALID_ARGUMENT", "HTTP 请求头内容无效"))?);
     }
     if let Some(credential) = request.credential {
-        let secret = plugin_secrets::load(app, &account(&session.plugin_id, &credential.id)?)
+        let secret = Credential::load(app, &account(&session.plugin_id, &credential.id)?)
             .map_err(|message| error("INTERNAL_ERROR", message))?
             .ok_or_else(|| error("NOT_FOUND", "请先在本设备配置此插件的凭据"))?;
         if secret.origin != url.origin().ascii_serialization() {

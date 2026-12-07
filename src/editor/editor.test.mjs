@@ -42,18 +42,18 @@ test('a source edit invalidates the previous rich baseline until the current sou
   assert.equal(source.value, 'edited after reading\n');
 });
 
-test('IR preserves canonical image references and excludes rendered diagram content', () => {
+test('native IR input matches a clean snapshot for resolved images and runtime code previews', () => {
   const lute = globalThis.Lute.New();
   lute.SetSanitize(true);
   lute.SetVditorIR(true);
   lute.SetVditorCodeBlockPreview(false);
-  const source = '![image](../../assets/photo.png)\n\n```mermaid\ngraph LR\n A --> B\n```\n';
+  const source = '# 图文\n\n- [x] ![图片](../../assets/photo.png "说明")\n- [![link](../../assets/photo.png)](https://example.com)\n\n| 表格 |\n|---|\n| ![图](../../assets/photo.png) |\n\n![ref][]\n\n[ref]: ../../assets/photo.png\n\n```ts\nconst x = 1;\n```\n\n```mermaid\ngraph LR\n A --> B\n```\n';
   const original = lute.Md2VditorIRDOM(source);
   const resolved = original
-    .replace('src="../../assets/photo.png"', 'src="data:image/png;base64,AAA" data-note-asset="../../assets/photo.png"')
-    .replace('</pre>', '</pre><div class="vditor-ir__preview note-code-preview" data-render="1" contenteditable="false"><svg>rendered graph</svg></div>');
+    .replaceAll('src="../../assets/photo.png"', 'src="data:image/png;base64,AAA" data-note-asset="../../assets/photo.png"')
+    .replaceAll('</pre>', '</pre><div class="vditor-ir__preview note-code-preview" data-render="1" contenteditable="false"><div class="cm-editor">rendered code</div><svg>rendered graph</svg></div>');
   assert.equal(lute.VditorIRDOM2Md(resolved), lute.VditorIRDOM2Md(original));
-  assert.doesNotMatch(lute.VditorIRDOM2Md(resolved), /data:image|rendered graph/);
+  assert.doesNotMatch(lute.VditorIRDOM2Md(resolved), /data:image|rendered (code|graph)/);
 });
 
 test('HTML rendering strips script tags and inline event handlers', () => {

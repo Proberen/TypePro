@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
@@ -16,6 +17,10 @@ const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_DOC: usize = 16 * 1024 * 1024;
 const MAX_ASSET: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 10_000;
+static EXTENSION_TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$").unwrap());
+static PLUGIN_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$").unwrap());
+static PLUGIN_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.(?:js|css|json|txt|md|svg)$").unwrap());
+pub(crate) static ASSET_REFERENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.\./\.\./assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[A-Za-z0-9]{1,12}").unwrap());
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -169,7 +174,7 @@ struct DocumentIndex {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NotebookIndex {
+pub struct NotebookIndex {
     id: String,
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,9 +231,7 @@ fn extension_time(value: &str, device: &str) -> Result<()> {
     valid_id(device)?;
     let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| "插件同步时间无效")?;
     if value.len() > 40
-        || !Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$")
-            .unwrap()
-            .is_match(value)
+        || !EXTENSION_TIME.is_match(value)
         || parsed
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
             .get(..19)
@@ -265,9 +268,7 @@ fn validate_plugin_manifest(manifest: &PluginManifest) -> Result<()> {
         || manifest.name.trim().is_empty()
         || manifest.name.chars().count() > 60
         || manifest.version.len() > 40
-        || !Regex::new(r"^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$")
-            .unwrap()
-            .is_match(&manifest.version)
+        || !PLUGIN_VERSION.is_match(&manifest.version)
         || ![1, 2, 3].contains(&manifest.api_version)
         || manifest
             .description
@@ -312,10 +313,9 @@ fn validate_plugin_files(files: &BTreeMap<String, String>, api_version: u8, code
     if files.len() > 126 || (!files.is_empty() && api_version != 3) {
         return Err("插件资源需要 API 3 且最多 126 个文件".into());
     }
-    let path_pattern = Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.(?:js|css|json|txt|md|svg)$").unwrap();
     let mut total = code.len() + serde_json::to_vec(manifest).map_err(err)?.len();
     for (path, value) in files {
-        if path.len() > 200 || !path_pattern.is_match(path)
+        if path.len() > 200 || !PLUGIN_PATH.is_match(path)
             || path.split('/').any(|part| part.is_empty() || matches!(part, "." | ".." | "__proto__" | "prototype" | "constructor"))
             || value.len() > 4 * 1024 * 1024 {
             return Err("插件资源路径或大小无效".into());
@@ -571,8 +571,7 @@ fn asset_name(reference: &str) -> Result<&str> {
     Ok(name)
 }
 fn asset_references(markdown: &str) -> BTreeSet<String> {
-    let regex = Regex::new(r"\.\./\.\./assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[A-Za-z0-9]{1,12}").expect("static asset regex");
-    regex
+    ASSET_REFERENCE
         .find_iter(markdown)
         .map(|m| m.as_str().to_string())
         .collect()
@@ -949,7 +948,10 @@ impl Storage {
         )?;
         Ok(())
     }
-    fn recover(&self) -> Result<()> {
+    pub fn needs_recovery(&self) -> bool {
+        self.root.join("pending.json").exists()
+    }
+    pub fn recover(&self) -> Result<()> {
         let pending = self.root.join("pending.json");
         if pending.exists() {
             let workspace: Workspace = serde_json::from_slice(&read_limited(
@@ -962,17 +964,46 @@ impl Storage {
         }
         Ok(())
     }
-    pub fn load(&self) -> Result<Workspace> {
-        self.recover()?;
-        let index_path = self.root.join("index.json");
-        if !index_path.exists() {
-            return Ok(Workspace::default());
+    fn read_index(&self) -> Result<Option<Index>> {
+        let path = self.root.join("index.json");
+        if !path.exists() {
+            return Ok(None);
         }
-        let index: Index = serde_json::from_slice(&read_limited(&index_path, MAX_TOTAL as usize)?)
+        let index: Index = serde_json::from_slice(&read_limited(&path, MAX_TOTAL as usize)?)
             .map_err(|e| format!("笔记索引无法读取，原文件已保留：{e}"))?;
         if index.version != 1 {
             return Err("不支持的笔记版本".into());
         }
+        Ok(Some(index))
+    }
+    fn read_document(root: &Path, notebook: &str, document: DocumentIndex) -> Result<Document> {
+        valid_id(&document.id)?;
+        let path = checked_path(root, Path::new(&document_path(notebook, &document.id)))?;
+        Ok(Document {
+            markdown: String::from_utf8(read_limited(&path, MAX_DOC)?).map_err(err)?,
+            id: document.id,
+            title: document.title,
+            updated_at: document.updated_at,
+        })
+    }
+    pub fn preview_document(&self, notebook: &str, document: &str) -> Result<Document> {
+        valid_id(notebook)?;
+        let entry = self.read_index()?.ok_or("文档不存在")?.notebooks.into_iter()
+            .find(|book| book.id == notebook)
+            .and_then(|book| book.documents.into_iter().find(|doc| doc.id == document))
+            .ok_or("文档不存在")?;
+        let root = self.notebook_root(notebook, &self.locations()?)?;
+        Self::read_document(&root, notebook, entry)
+    }
+    pub fn load(&self) -> Result<Workspace> {
+        self.recover()?;
+        self.load_indexed(|_| {})
+    }
+    pub fn load_indexed(&self, announce: impl FnOnce(&[NotebookIndex])) -> Result<Workspace> {
+        let Some(index) = self.read_index()? else {
+            return Ok(Workspace::default());
+        };
+        announce(&index.notebooks);
         let mut workspace = Workspace {
             version: 1,
             notebooks: vec![],
@@ -983,19 +1014,9 @@ impl Storage {
         for notebook in index.notebooks {
             valid_id(&notebook.id)?;
             let root = self.notebook_root(&notebook.id, &locations)?;
-            let mut documents = vec![];
-            for document in notebook.documents {
-                valid_id(&document.id)?;
-                let path =
-                    checked_path(&root, Path::new(&document_path(&notebook.id, &document.id)))?;
-                let markdown = String::from_utf8(read_limited(&path, MAX_DOC)?).map_err(err)?;
-                documents.push(Document {
-                    id: document.id,
-                    title: document.title,
-                    markdown,
-                    updated_at: document.updated_at,
-                });
-            }
+            let documents = notebook.documents.into_iter()
+                .map(|doc| Self::read_document(&root, &notebook.id, doc))
+                .collect::<Result<_>>()?;
             workspace.notebooks.push(Notebook {
                 id: notebook.id,
                 name: notebook.name,
@@ -1509,6 +1530,31 @@ mod tests {
             extensions: None,
         }
     }
+    #[test]
+    fn startup_lists_metadata_and_can_preview_one_document_before_full_validation() {
+        let (_dir, storage) = store();
+        let mut workspace = sample();
+        let book = &mut workspace.notebooks[0];
+        let mut other = book.documents[0].clone();
+        other.id = id();
+        book.documents.push(other);
+        storage.save(&workspace).unwrap();
+        let book = &workspace.notebooks[0];
+        let first = &book.documents[0];
+        fs::remove_file(storage.root.join(document_path(&book.id, &book.documents[1].id))).unwrap();
+
+        let mut announced = false;
+        let result = storage.load_indexed(|books| {
+            let metadata = serde_json::to_value(books).unwrap();
+            assert_eq!(metadata[0]["documents"][0]["id"], first.id);
+            assert!(metadata[0]["documents"][0].get("markdown").is_none());
+            assert_eq!(storage.preview_document(&book.id, &first.id).unwrap(), *first);
+            announced = true;
+        });
+        assert!(announced && result.is_err());
+        assert!(storage.preview_document(&book.id, &id()).is_err());
+    }
+
     #[test]
     fn publication_preserves_a_target_created_after_preflight() {
         let dir = tempfile::tempdir().unwrap();

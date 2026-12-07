@@ -144,16 +144,16 @@ export async function mergeWorkspaces(
   for (const value of documents.values()) preserveBook(value.bookId);
   // Keep local order, append remote additions, then deterministic recovered/conflict IDs.
   for (const book of books.values()) {
-    const order = new Set([
-      ...(local.books.get(book.id)?.documents.map(document => document.id) || []),
-      ...(remote.books.get(book.id)?.documents.map(document => document.id) || []),
-      ...documents.keys(),
-    ]);
-    for (const id of order) {
-      const value = documents.get(id);
-      if (value?.bookId === book.id) book.documents.push(value.document);
+    for (const original of [local.books.get(book.id), remote.books.get(book.id)]) {
+      for (const { id } of original?.documents ?? []) {
+        const value = documents.get(id);
+        if (value?.bookId !== book.id) continue;
+        book.documents.push(value.document);
+        documents.delete(id);
+      }
     }
   }
+  for (const value of documents.values()) books.get(value.bookId)!.documents.push(value.document);
   // Conflict preservation can increase capacity; reject before any caller saves or publishes.
   const extensions = baseInput?.extensions || localInput.extensions || remoteInput?.extensions
     ? { extensions: mergeExtensions(remoteInput ? baseInput?.extensions : undefined, localInput.extensions, remoteInput?.extensions) } : {};

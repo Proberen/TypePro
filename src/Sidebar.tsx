@@ -1,8 +1,8 @@
 import { ArrowDownUp, ChevronDown, ChevronsLeft, GitBranch, FileText, Home, MoreHorizontal, Plus, Puzzle } from 'lucide-react';
 import { useRef } from 'react';
-import type { Notebook } from './lib/types';
+import type { IndexedNotebook } from './lib/types';
 interface Props {
-  notebooks: Notebook[]; bookId: string|null; documentId:string|null; hidden:boolean; width:number;
+  notebooks: IndexedNotebook[]; bookId: string|null; documentId:string|null; hidden:boolean; width:number;
   onHome:()=>void; onCollapse:()=>void; onSelect:(bookId:string,documentId?:string)=>void; onCreate:()=>void;
   onSwitch:(anchor:HTMLElement)=>void; onMenu:(bookId:string,documentId:string|undefined,anchor:HTMLElement)=>void;
   onSync:()=>void;syncLabel:string;onTransfer:()=>void;onPlugins:()=>void;onResize:(width:number)=>void;

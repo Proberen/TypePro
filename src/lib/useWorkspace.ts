@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { loadWorkspace, saveWorkspace } from "./bridge";
-import type { Workspace } from "./types";
+import { command, loadWorkspace, saveWorkspace } from "./bridge";
+import { startWorkspaceRead } from "./workspace-startup";
+import type { IndexedNotebook, NoteDocument, Workspace } from "./types";
 
 export function useWorkspace() {
+  const startup = useRef<ReturnType<typeof startWorkspaceRead> | null>(null);
+  const readPreview = useCallback((bookId: string, docId: string) => startup.current?.preview(bookId, docId) ?? Promise.resolve(null), []);
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [catalog, setCatalog] = useState<IndexedNotebook[] | null>(null);
   const current = useRef<Workspace | null>(null);
   const [status, setStatus] = useState<
     "loading" | "saved" | "saving" | "error"
@@ -64,6 +68,7 @@ export function useWorkspace() {
   const replacePersisted = useCallback((next: Workspace) => {
     current.current = next;
     setWorkspace(next);
+    setCatalog(null);
     revision.current++;
     savedRevision.current = revision.current;
     queuedRevision.current = -1;
@@ -73,12 +78,22 @@ export function useWorkspace() {
 
   useEffect(() => {
     let alive = true;
-    void loadWorkspace().then(
+    const opening = startWorkspaceRead(
+      loadWorkspace,
+      (notebookId, documentId) => command<NoteDocument>("preview_document", { notebookId, documentId }),
+      books => { if (alive && !current.current) setCatalog(books); },
+    );
+    startup.current = opening;
+    void opening.ready.then(
       (value) => {
-        if (alive) replacePersisted(value);
+        if (alive) {
+          startup.current = null;
+          replacePersisted(value);
+        }
       },
       (e) => {
         if (alive) {
+          startup.current = null;
           setStatus("error");
           setError(String(e));
         }
@@ -86,8 +101,9 @@ export function useWorkspace() {
     );
     return () => {
       alive = false;
+      startup.current = null;
       clearTimeout(timer.current);
     };
   }, [replacePersisted]);
-  return { workspace, current, update, flush, replacePersisted, status, error };
+  return { workspace, catalog, readPreview, current, update, flush, replacePersisted, status, error };
 }

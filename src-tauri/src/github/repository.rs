@@ -145,8 +145,6 @@ fn validate_snapshot(snapshot: &SyncSnapshot) -> Result<()> {
     Ok(())
 }
 fn validate_asset_references(snapshot: &SyncSnapshot, paths: &BTreeSet<&str>) -> Result<()> {
-    static REFERENCES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let regex = REFERENCES.get_or_init(|| regex::Regex::new(r"\.\./\.\./assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[A-Za-z0-9]{1,12}").expect("static asset regex"));
     for book in &snapshot.notebooks {
         if let Some(cover) = book.cover.as_deref() {
             if !matches!(
@@ -160,7 +158,7 @@ fn validate_asset_references(snapshot: &SyncSnapshot, paths: &BTreeSet<&str>) ->
             }
         }
         for document in &book.documents {
-            for reference in regex.find_iter(&document.markdown) {
+            for reference in crate::storage::ASSET_REFERENCE.find_iter(&document.markdown) {
                 if !paths.contains(&reference.as_str()[6..]) {
                     return Err("同步清单缺少文档引用的附件".into());
                 }
@@ -952,7 +950,7 @@ impl Github {
         sha(&head)?;
         validate_snapshot(&snapshot)?;
         let mut inner = self.inner.lock().await;
-        if github_secrets::load(app, &inner.config.client_id)?.is_none() {
+        if Credentials::load(app, &inner.config.client_id)?.is_none() {
             return Err("AUTH_REQUIRED:请先连接 GitHub".into());
         }
         Self::repository(&inner.config)?;

@@ -10,6 +10,7 @@ export interface Notebook {
   cover?: string;
   documents: NoteDocument[];
 }
+export type IndexedNotebook = Omit<Notebook, "documents"> & { documents: Omit<NoteDocument, "markdown">[] };
 export interface InstalledPlugin {
   manifest: {
     id: string;

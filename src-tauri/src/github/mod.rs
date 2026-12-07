@@ -1,7 +1,7 @@
 mod http;
 mod model;
 mod repository;
-use crate::github_secrets::{self, Credentials};
+use crate::device_secrets::{Credentials, DeviceSecret};
 pub use crate::storage::SyncFile;
 pub use model::*;
 use reqwest::Method;
@@ -190,7 +190,7 @@ impl Github {
     }
     fn state(&self, app: &AppHandle, config: &Config) -> Result<GithubStatus> {
         let connected =
-            !config.client_id.is_empty() && github_secrets::load(app, &config.client_id)?.is_some();
+            !config.client_id.is_empty() && Credentials::load(app, &config.client_id)?.is_some();
         Ok(GithubStatus {
             client_id: config.client_id.clone(),
             app_slug: config.app_slug.clone(),
@@ -238,7 +238,7 @@ impl Github {
         let mut inner = self.inner.lock().await;
         if inner.config.client_id != client_id || inner.config.app_slug != app_slug {
             if !inner.config.client_id.is_empty() {
-                github_secrets::remove(app, &inner.config.client_id)?;
+                Credentials::remove(app, &inner.config.client_id)?;
             }
             inner.config.account = None;
             inner.config.repository = None;
@@ -391,7 +391,7 @@ impl Github {
             return Err("GitHub 账号标识异常".into());
         }
         self.check_cancelled(generation)?;
-        github_secrets::save(app, &inner.config.client_id, &credentials)?;
+        credentials.save(app, &inner.config.client_id)?;
         if inner
             .config
             .account
@@ -424,14 +424,14 @@ impl Github {
     }
     async fn token(&self, app: &AppHandle, config: &Config) -> Result<String> {
         let mut credentials =
-            github_secrets::load(app, &config.client_id)?.ok_or("AUTH_REQUIRED:请先连接 GitHub")?;
+            Credentials::load(app, &config.client_id)?.ok_or("AUTH_REQUIRED:请先连接 GitHub")?;
         if !credentials.expires_at.is_some_and(|t| t <= now() + 60) {
             return Ok(credentials.access_token);
         }
         if credentials.refresh_expires_at.is_some_and(|t| t <= now())
             || credentials.refresh_token.is_none()
         {
-            github_secrets::remove(app, &config.client_id)?;
+            Credentials::remove(app, &config.client_id)?;
             return Err("AUTH_REQUIRED:GitHub 授权已过期，请重新连接".into());
         }
         let response = self
@@ -451,11 +451,11 @@ impl Github {
             .map_err(|_| "无法刷新 GitHub 授权，请联网后重试")?;
         let value = http::json(response, 32768).await?;
         if value.get("error").is_some() {
-            github_secrets::remove(app, &config.client_id)?;
+            Credentials::remove(app, &config.client_id)?;
             return Err("AUTH_REQUIRED:GitHub 授权已失效，请重新连接".into());
         }
         credentials = credential_response(&value)?;
-        github_secrets::save(app, &config.client_id, &credentials)?;
+        credentials.save(app, &config.client_id)?;
         Ok(credentials.access_token)
     }
     async fn raw_api(
@@ -486,7 +486,7 @@ impl Github {
             .err()
             .is_some_and(|s| s.starts_with("AUTH_REQUIRED:"))
         {
-            github_secrets::remove(app, &config.client_id)?;
+            Credentials::remove(app, &config.client_id)?;
         }
         result
     }
@@ -508,7 +508,7 @@ impl Github {
         self.cancellation.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.inner.lock().await;
         if !inner.config.client_id.is_empty() {
-            github_secrets::remove(app, &inner.config.client_id)?;
+            Credentials::remove(app, &inner.config.client_id)?;
         }
         inner.authorization = None;
         inner.config.account = None;
