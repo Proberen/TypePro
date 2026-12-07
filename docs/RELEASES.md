@@ -4,6 +4,7 @@
 
 | 版本 | Mac（Apple Silicon） | Android | 源码 |
 | --- | --- | --- | --- |
+| [1.8.8](https://github.com/Proberen/TypePro/releases/tag/v1.8.8) | DMG | APK | 标签与源码 ZIP |
 | [1.8.7](https://github.com/Proberen/TypePro/releases/tag/v1.8.7) | DMG | APK | 标签与源码 ZIP |
 | [1.7.6](https://github.com/Proberen/TypePro/releases/tag/v1.7.6) | DMG | APK | 标签与源码 ZIP |
 | [1.7.5](https://github.com/Proberen/TypePro/releases/tag/v1.7.5) | DMG | APK | 标签与源码 ZIP |

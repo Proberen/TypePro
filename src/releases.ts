@@ -5,6 +5,14 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.8",
+    changes: [
+      "大笔记库启动时先显示目录。打开的笔记可以先阅读 Markdown 原文，完整校验后即可编辑。",
+      "切换长笔记时减少重复装载。编辑长列表、带图片的笔记和重复搜索正文时，减少重复处理。",
+      "加快大型笔记库的同步合并，以及插件列出大量存储记录的操作。",
+    ],
+  },
+  {
     version: "1.8.7",
     changes: [
       "修复改完源码、经过阅读再回到编辑时显示旧稿，以及后续修改丢失的问题。",
