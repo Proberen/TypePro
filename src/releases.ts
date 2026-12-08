@@ -5,6 +5,10 @@ export interface Release {
 
 export const RELEASES: readonly Release[] = [
   {
+    version: "1.8.9",
+    changes: ["修复 Android 1.8.8 点应用图标即退出的问题。已有用户可直接覆盖安装，继续使用本机笔记。"],
+  },
+  {
     version: "1.8.8",
     changes: [
       "大笔记库启动时先显示目录。打开的笔记可以先阅读 Markdown 原文，完整校验后即可编辑。",

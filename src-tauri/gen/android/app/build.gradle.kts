@@ -22,8 +22,8 @@ android {
         applicationId = "com.localnotes.notebook"
         minSdk = 26
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1008008").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.8.8")
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1008009").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.8.9")
     }
     signingConfigs {
         create("personalRelease") {

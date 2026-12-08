@@ -19,6 +19,10 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# Native startup looks up this inherited method by its exact JNI name and return type.
+-keep class com.localnotes.notebook.TauriActivity {
+    public app.tauri.plugin.PluginManager getPluginManager();
+}
 # Tauri registers this app-local plugin and parses its arguments reflectively.
 -keep class com.localnotes.notebook.TransferPlugin { *; }
 -keep class com.localnotes.notebook.TransferArgs { *; }

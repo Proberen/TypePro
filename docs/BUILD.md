@@ -1,5 +1,16 @@
 # 构建记录
 
+## Android 正式 APK 的启动检查
+
+Android 启动时，Tauri 原生代码通过 JNI 在 Activity 上按名称查找插件管理器。生成目录可能因复用编译缓存而缺少框架的混淆规则，项目在 `proguard-rules.pro` 保留这个方法。用 Android SDK 的 `apkanalyzer` 核对最终签名 APK 中的方法及返回类型：
+
+```sh
+apkanalyzer dex code --class com.localnotes.notebook.TauriActivity \
+  --method 'getPluginManager()Lapp/tauri/plugin/PluginManager;' "$APK"
+```
+
+在隔离设备上覆盖安装正式 APK，冷启动并重开一篇已保存的合成笔记。该步骤可同时发现启动时的 JNI 链接错误和已有数据读取回归。
+
 ## Mac 自动化测试的凭据隔离
 
 macOS 的原生库单元测试默认使用进程内的模拟凭据。生成供窗口自动化使用的原生程序时，在隔离副本的构建环境设置 `TYPEPRO_NATIVE_QA=1`。此命令适用于已获本地构建授权的隔离副本。
