@@ -229,7 +229,7 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
 }
 .document-tools.outline-open > .outline-toggle { visibility: hidden; }
 .document-outline {
-  position: absolute; left: 16px; top: 12px; bottom: 18px; width: 224px; z-index: 20;
+  position: relative; flex: none; width: 224px; margin: 12px 0 18px 14px; z-index: 20;
   background: var(--panel);
   -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border); border-radius: var(--radius-md);
@@ -379,7 +379,7 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
   .editor-header { height: 54px; padding: 0 10px; gap: 5px; }
   .theme-top, .breadcrumb .book-crumb, .breadcrumb .sep, .mode-switch-btn span { display: none; }
   .document-tools > .outline-toggle { left: 12px; }
-  .document-outline { inset: 0 auto 0 0; width: min(280px, calc(100% - 40px)); border-radius: 0 var(--radius-md) var(--radius-md) 0; z-index: 30; }
+  .document-outline { position: absolute; margin: 0; inset: 0 auto 0 0; width: min(280px, calc(100% - 40px)); border-radius: 0 var(--radius-md) var(--radius-md) 0; z-index: 30; }
   .toast, .error-toast { bottom: 72px; font-size: 11.5px; }
 }
 

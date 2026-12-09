@@ -395,3 +395,34 @@ test('QA regressions: body-cell table align, plain alpha list, block drag moveBl
   assert.match(cssSrc, /\.note-find-bar\b/, 'FindBar styles must match .note-find-bar');
   assert.match(cssSrc, /\.tp-toc-list\b/, 'TOC styles must be defined');
 });
+
+test('CJK and trailing-space bold parsing + clean whitespace-outside serialization', () => {
+  const cases = [
+    ['- **workflow（prompt chaining） **：把任务拆解', 'workflow（prompt chaining） '],
+    ['- **中文（括号）**后面直接跟字', '中文（括号）'],
+    ['- **用 `code` **：后面', '用 '],
+  ];
+  for (const [md, boldText] of cases) {
+    const doc = parseMarkdown(md);
+    let foundStrong = false;
+    doc.descendants((node) => {
+      if (node.isText && node.marks.some((m) => m.type.name === 'strong') && node.text.includes(boldText)) foundStrong = true;
+    });
+    assert.equal(foundStrong, true, `expected strong mark for: ${md}`);
+  }
+  // Escaped asterisks and lone `x ** y` must stay literal while `**bold**` after it still works
+  const escaped = parseMarkdown('\\*\\*not bold\\*\\*');
+  assert.equal(escaped.child(0).firstChild.marks.length, 0);
+  assert.equal(escaped.child(0).textContent, '**not bold**');
+
+  const mixed = parseMarkdown('x ** y **bold**');
+  let strongMixed = '';
+  mixed.descendants((n) => { if (n.isText && n.marks.some((m) => m.type.name === 'strong')) strongMixed += n.text; });
+  assert.equal(strongMixed, 'bold');
+
+  // Serializing bold with trailing space moves space outside `**` so CommonMark stays valid
+  const docWithSpace = parseMarkdown('**workflow（prompt chaining） **：把任务拆解');
+  const serialized = serializeMarkdown(docWithSpace);
+  assert.equal(serialized.trim(), '**workflow（prompt chaining）** ：把任务拆解');
+  assert.equal(serializeMarkdown(parseMarkdown(serialized)), serialized);
+});

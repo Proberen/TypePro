@@ -61,6 +61,9 @@
   position: relative; scroll-padding-top: 72px;
   padding: 28px max(28px, calc((100% - var(--document-max-width)) / 2)) 160px max(60px, calc((100% - var(--document-max-width)) / 2));
 }
+.document-outline + .editor-surface {
+  padding-left: max(28px, calc((100% - var(--document-max-width)) / 2));
+}
 .tp-prosemirror-host.is-hidden { display: none; }
 .markdown-source-host { min-height: 60vh; }
 

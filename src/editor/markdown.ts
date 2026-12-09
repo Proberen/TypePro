@@ -6,6 +6,41 @@ import { CALLOUT_TYPES, INDENT_STEP_PX, clampIndent, editorSchema as S, parseInl
 export interface EditorHeading { id: string; text: string; level: number }
 
 const mdParser = new MarkdownIt({ html: true, linkify: true, typographer: false, breaks: false });
+// Relax CommonMark strict flanking for `**...**` so CJK punctuation (`**词（注）**后`)
+// and accidental inner spaces (`**workflow（prompt chaining） **：`) still render bold,
+// while preserving escaped `\*\*` (not in delimiters) and lone `x ** y`.
+mdParser.inline.ruler2.before('balance_pairs', 'cjk_strong_delims', (state) => {
+  const delims = state.delimiters;
+  const runs: typeof delims[] = [];
+  for (let i = 0; i < delims.length;) {
+    const d = delims[i], len = d.length || 0;
+    if (d.marker === 0x2a && len >= 2) {
+      const run: typeof delims = [];
+      for (let k = 0; k < len && i + k < delims.length; k++) run.push(delims[i + k]);
+      runs.push(run);
+      i += len;
+    } else i++;
+  }
+  const active = runs.length % 2 === 1
+    ? runs.filter((r) => {
+      const prev = state.tokens[r[0].token - 1]?.content.slice(-1) || '';
+      const next = state.tokens[r[r.length - 1].token + 1]?.content[0] || '';
+      return !(/\s/.test(prev) && /\s/.test(next));
+    })
+    : runs;
+  if (active.length < 2) return false;
+  let opened = false;
+  for (const run of active) {
+    if (!opened) {
+      if (!run[0].open) run.forEach((x) => { x.open = true; });
+      opened = true;
+    } else {
+      if (!run[0].close) run.forEach((x) => { x.close = true; });
+      opened = false;
+    }
+  }
+  return false;
+});
 type Token = ReturnType<typeof mdParser.parse>[number];
 
 const attr = (tag: string, name: string): string | null => {
@@ -343,8 +378,12 @@ function serializeInline(fragment: Fragment): string {
       }
       for (const m of node.marks) {
         const wrap = MARK_WRAP[m.type.name];
-        if (wrap) text = `${wrap}${text}${wrap}`;
-        else if (m.type.name === 'link') text = `[${text}](${m.attrs.href}${m.attrs.title ? ` "${m.attrs.title}"` : ''})`;
+        if (wrap) {
+          const lead = text.match(/^\s+/)?.[0] || '';
+          const trail = text.slice(lead.length).match(/\s+$/)?.[0] || '';
+          const core = text.slice(lead.length, text.length - trail.length);
+          text = core ? `${lead}${wrap}${core}${wrap}${trail}` : text;
+        } else if (m.type.name === 'link') text = `[${text}](${m.attrs.href}${m.attrs.title ? ` "${m.attrs.title}"` : ''})`;
         else if (m.type.name === 'textStyle') { const css = styleToCSS(m.attrs); if (css) text = `<span style="${css}">${text}</span>`; }
       }
       out += text;
