@@ -1,4 +1,4 @@
-import { Compartment, Transaction, type Extension } from '@codemirror/state';
+import { Compartment, EditorState, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutter, lineNumbers, placeholder as placeholderExtension } from '@codemirror/view';
 import { redo, undo } from '@codemirror/commands';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
@@ -11,6 +11,7 @@ export interface CodeEditorOptions {
   language: string;
   ariaLabel?: string;
   lineWrapping?: boolean;
+  readOnly?: boolean;
   placeholder?: string;
   onScroll?: () => void;
   onChange?: (value: string) => void;
@@ -114,6 +115,7 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
     }),
   ];
   if (options.lineWrapping) extensions.push(EditorView.lineWrapping);
+  if (options.readOnly) extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false));
   if (options.placeholder) extensions.push(placeholderExtension(options.placeholder));
   const view = new EditorView({ parent: host, state: createCodeEditorState(options.value, extensions) });
   const scrollHandler = options.onScroll ? () => options.onScroll?.() : null;

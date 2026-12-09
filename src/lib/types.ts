@@ -10,7 +10,9 @@ export interface Notebook {
   cover?: string;
   documents: NoteDocument[];
 }
-export type IndexedNotebook = Omit<Notebook, "documents"> & { documents: Omit<NoteDocument, "markdown">[] };
+export type IndexedDocument = Omit<NoteDocument, "markdown">;
+export type IndexedNotebook = Omit<Notebook, "documents"> & { documents: IndexedDocument[] };
+
 export interface InstalledPlugin {
   manifest: {
     id: string;
@@ -58,6 +60,38 @@ export interface Workspace {
   plugins: InstalledPlugin[];
   extensions?: ExtensionState;
 }
+export interface VaultIndex {
+  version: 1;
+  notebooks: IndexedNotebook[];
+  plugins: InstalledPlugin[];
+  extensions?: ExtensionState;
+}
+export interface SearchHit {
+  id: string;
+  notebookId: string;
+  notebook: string;
+  title: string;
+  updatedAt: string;
+  snippet: string;
+  matchInBody: boolean;
+}
+export interface SearchResult {
+  results: SearchHit[];
+  hasMore: boolean;
+}
+export type VaultOp =
+  | { op: "createNotebook"; id: string; name: string; cover?: string | null }
+  | { op: "renameNotebook"; notebookId: string; name: string }
+  | { op: "setCover"; notebookId: string; cover?: string | null }
+  | { op: "deleteNotebook"; notebookId: string }
+  | { op: "createDocument"; notebookId: string; id: string; title: string; markdown: string; updatedAt: string }
+  | { op: "moveDocument"; fromNotebookId: string; toNotebookId: string; documentId: string }
+  | { op: "deleteDocument"; notebookId: string; documentId: string }
+  | { op: "savePlugins"; plugins: InstalledPlugin[]; extensions?: ExtensionState | null }
+  | { op: "saveExtensions"; extensions?: ExtensionState | null }
+  | { op: "putExtensionEntry"; entry: ExtensionEntry }
+  | { op: "removeExtensionEntry"; pluginId: string; key: string; updatedAt: string; deviceId: string };
+
 export type EditorMode = "edit" | "read" | "source";
 export interface TransferFile {
   name: string;

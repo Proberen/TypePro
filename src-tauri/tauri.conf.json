@@ -18,14 +18,18 @@
         "height": 820,
         "minWidth": 360,
         "minHeight": 560,
-        "backgroundColor": "#FFFFFF",
+        "transparent": true,
+        "windowEffects": {
+          "effects": ["sidebar"],
+          "state": "followsWindowActiveState"
+        },
         "dragDropEnabled": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' tauri://localhost http://tauri.localhost https://tauri.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src ipc: http://ipc.localhost 'self' https:; frame-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' tauri://localhost http://tauri.localhost https://tauri.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http: typepro-asset: http://typepro-asset.localhost; font-src 'self' data:; connect-src ipc: http://ipc.localhost 'self' https:; frame-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
     }
   },
   "bundle": {

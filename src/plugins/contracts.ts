@@ -1,4 +1,4 @@
-import type { NoteDocument, Workspace } from '../lib/types';
+import type { NoteDocument, SearchResult, VaultIndex } from '../lib/types';
 
 export type PluginSlot = 'home.widget' | 'app.page' | 'plugin.settings' | 'editor.sidebar';
 export interface PluginView {
@@ -8,7 +8,6 @@ export interface PluginView {
 export interface PluginCommand {
   id: string; label: string; pluginId: string; locations: string[]; icon?: string; shortcut?: string;
 }
-export interface PluginPanel { id: string; title: string; text: string; pluginId: string }
 export interface PluginTheme { mode: 'light' | 'dark'; accent: string }
 export interface DocumentChange {
   documentId: string; title: string; beforeMarkdown: string; afterMarkdown: string;
@@ -20,7 +19,9 @@ export type PluginDialog =
   | { kind: 'secret'; title: string; origin: string }
   | { kind: 'review'; title: string; before: string; after: string };
 export interface PluginHostOptions {
-  getWorkspace: () => Workspace;
+  getVault: () => VaultIndex;
+  readDocument: (id: string) => Promise<NoteDocument | null>;
+  searchDocuments: (query: string, limit: number, offset: number) => Promise<SearchResult>;
   getActiveDocumentId: () => string | null;
   getTheme: () => PluginTheme;
   replaceDocument: (id: string, markdown: string, expectedMarkdown?: string) => void | Promise<void>;

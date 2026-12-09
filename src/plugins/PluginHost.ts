@@ -4,8 +4,8 @@ import { validatePlugin } from './packages';
 import { extensionDeviceId } from './state';
 import { openLink } from '../lib/bridge';
 import { PluginServices, httpsOrigin } from './services';
-import { PluginError, pluginError, type DocumentChange, type PluginCommand, type PluginHostOptions, type PluginPanel, type PluginView } from './contracts';
-export type { PluginHostOptions, PluginCommand, PluginPanel, PluginView } from './contracts';
+import { PluginError, pluginError, type DocumentChange, type PluginCommand, type PluginHostOptions, type PluginView } from './contracts';
+export type { PluginHostOptions, PluginCommand, PluginView } from './contracts';
 
 interface Connection {
   frame: HTMLIFrameElement; token: string; viewId?: string;
@@ -14,7 +14,7 @@ interface Connection {
 }
 interface RunningPlugin {
   plugin: InstalledPlugin; main: Connection; connections: Set<Connection>; services: PluginServices;
-  commands: Map<string, PluginCommand>; panels: Map<string, PluginPanel>; views: Map<string, PluginView>;
+  commands: Map<string, PluginCommand>; views: Map<string, PluginView>;
   timeout: ReturnType<typeof setTimeout>; requests: number; lastRequestAt: number;
   pending: Map<string, { resolve: () => void; reject: (error: Error) => void; timeout: ReturnType<typeof setTimeout> }>;
 }
@@ -66,7 +66,6 @@ export class PluginHost {
     }
   }
   getCommands(): PluginCommand[] { return [...this.running.values()].flatMap(p => [...p.commands.values()]); }
-  getPanels(): PluginPanel[] { return [...this.running.values()].flatMap(p => [...p.panels.values()]); }
   getViews(slot?: PluginView['slot']): PluginView[] { return [...this.running.values()].flatMap(p => [...p.views.values()]).filter(view => !slot || view.slot === slot); }
   hasPermission(pluginId: string, permission: string) { return !!this.running.get(pluginId)?.plugin.manifest.permissions.includes(permission); }
   hasDocumentSubscribers() { return [...this.running.values()].some(p => [...p.connections].some(c => c.subscriptions.has('document.changed'))); }
@@ -147,12 +146,12 @@ export class PluginHost {
     });
   }
   private start(plugin: InstalledPlugin) {
-    if (plugin.manifest.apiVersion === 2 && plugin.manifest.permissions.some(p => p === 'home.activity' || p === 'assistant'))
-      throw new PluginError('UNSUPPORTED_API', '此插件使用已停用的业务接口，请在插件市场更新到 API 3 版本；已有数据保留');
+    if (plugin.manifest.apiVersion !== 3)
+      throw new PluginError('UNSUPPORTED_API', '此插件使用已停用的旧版接口，请在插件市场更新到 API 3 版本；已有数据保留');
     const main = this.connection();
     const instance: RunningPlugin = {
       plugin, main, connections: new Set([main]), services: new PluginServices(randomToken(), plugin.manifest.id, plugin.manifest.networkOrigins ?? []),
-      commands: new Map(), panels: new Map(), views: new Map(), requests: 0, lastRequestAt: Date.now(), pending: new Map(),
+      commands: new Map(), views: new Map(), requests: 0, lastRequestAt: Date.now(), pending: new Map(),
       timeout: setTimeout(() => this.fail(instance, '启动超时，插件已停用'), 8000),
     };
     main.frame.onload = () => this.initialize(instance, main);
@@ -247,8 +246,8 @@ export class PluginHost {
   }
   private async handle(instance: RunningPlugin, connection: Connection, requestId: string, method: string, input: unknown, signal: AbortSignal): Promise<unknown> {
     const args = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {};
-    const workspace = () => this.options.getWorkspace();
-    const findDocument = (id: string) => workspace().notebooks.flatMap(n => n.documents).find(d => d.id === id);
+    const vault = () => this.options.getVault();
+    const findMeta = (docId: string) => vault().notebooks.flatMap(n => n.documents).find(d => d.id === docId);
     const id = instance.plugin.manifest.id;
     const dialog = async (value: Parameters<PluginHostOptions['showDialog']>[2]) => {
       const result = await this.options.showDialog(id, instance.plugin.manifest.name, value, signal);
@@ -270,29 +269,29 @@ export class PluginHost {
         this.options.onStateChange(); return null;
       }
       case 'events.unsubscribe': connection.subscriptions.delete(String(args.name ?? 'document.active')); this.options.onStateChange(); return null;
-      case 'notes.list': this.require(instance, 'notes.read'); return workspace().notebooks.map(n => ({ id: n.id, name: n.name, documents: n.documents.map(({ id, title, updatedAt }) => ({ id, title, updatedAt })) }));
-      case 'notes.get': this.require(instance, 'notes.read'); return findDocument(text(args.id, '文档 id', 64)) ?? null;
-      case 'notes.active': this.require(instance, 'notes.read'); return findDocument(this.options.getActiveDocumentId() ?? '') ?? null;
+      case 'notes.list': this.require(instance, 'notes.read'); return vault().notebooks.map(n => ({ id: n.id, name: n.name, documents: n.documents.map(({ id, title, updatedAt }) => ({ id, title, updatedAt })) }));
+      case 'notes.get': this.require(instance, 'notes.read'); return this.options.readDocument(text(args.id, '文档 id', 64));
+      case 'notes.active': this.require(instance, 'notes.read'); { const activeId = this.options.getActiveDocumentId(); return activeId ? this.options.readDocument(activeId) : null; }
       case 'notes.search': {
-        this.require(instance, 'notes.read'); const query = text(args.query, '搜索', 300).trim().toLocaleLowerCase();
+        this.require(instance, 'notes.read');
+        const query = text(args.query, '搜索', 300).trim();
         const limit = Math.max(1, Math.min(50, Number(args.limit) || 20)), offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
         if (!query) return { results: [], hasMore: false };
-        const matches = workspace().notebooks.flatMap(book => book.documents.map(doc => ({ ...doc, notebookId: book.id, notebook: book.name }))).filter(doc => (doc.title + '\n' + doc.markdown).toLocaleLowerCase().includes(query));
-        return { results: matches.slice(offset, offset + limit).map(doc => { const start = Math.max(0, doc.markdown.toLocaleLowerCase().indexOf(query) - 80); return { id: doc.id, title: doc.title, notebookId: doc.notebookId, notebook: doc.notebook, updatedAt: doc.updatedAt, snippet: doc.markdown.slice(start, start + 300) }; }), hasMore: offset + limit < matches.length };
+        return this.options.searchDocuments(query, limit, offset);
       }
-      case 'notes.open': this.require(instance, 'notes.read'); if (!findDocument(text(args.id, '文档 id', 64))) throw new PluginError('NOT_FOUND', '文档不存在'); this.options.openDocument(String(args.id)); return null;
+      case 'notes.open': this.require(instance, 'notes.read'); if (!findMeta(text(args.id, '文档 id', 64))) throw new PluginError('NOT_FOUND', '文档不存在'); this.options.openDocument(String(args.id)); return null;
       case 'notes.update': {
         this.require(instance, 'notes.write'); const documentId = text(args.id, '文档 id', 64), markdown = text(args.markdown, 'Markdown', 5 * 1024 * 1024);
-        if (!findDocument(documentId)) throw new PluginError('NOT_FOUND', '文档不存在');
+        if (!findMeta(documentId)) throw new PluginError('NOT_FOUND', '文档不存在');
         const expected = args.expectedMarkdown === undefined ? undefined : text(args.expectedMarkdown, '原正文', 5 * 1024 * 1024);
         await this.options.replaceDocument(documentId, markdown, expected); return null;
       }
       case 'notes.create': {
         this.require(instance, 'notes.write'); const notebookId = text(args.notebookId, '笔记 id', 64), title = text(args.title, '文档标题', 160).trim();
-        if (!title || !workspace().notebooks.some(n => n.id === notebookId)) throw new PluginError('INVALID_ARGUMENT', '标题或目标笔记无效');
+        if (!title || !vault().notebooks.some(n => n.id === notebookId)) throw new PluginError('INVALID_ARGUMENT', '标题或目标笔记无效');
         return this.options.createDocument(notebookId, title, text(args.markdown ?? '', 'Markdown', 5 * 1024 * 1024));
       }
-      case 'editor.context': this.require(instance, 'editor.read'); { const doc = findDocument(this.options.getActiveDocumentId() ?? ''); return doc ? { id: doc.id, title: doc.title, updatedAt: doc.updatedAt } : null; }
+      case 'editor.context': this.require(instance, 'editor.read'); { const doc = findMeta(this.options.getActiveDocumentId() ?? ''); return doc ? { id: doc.id, title: doc.title, updatedAt: doc.updatedAt } : null; }
       case 'editor.selection': this.require(instance, 'editor.read'); return this.options.getSelection();
       case 'editor.insert': case 'editor.replaceSelection': this.require(instance, 'editor.insert'); this.options.insertText(text(args.text, '插入文字', 1024 * 1024)); return null;
       case 'commands.register': {
@@ -332,7 +331,7 @@ export class PluginHost {
       case 'dialogs.reviewChanges': {
         this.require(instance, 'ui'); this.require(instance, 'notes.write'); this.require(instance, 'notes.read');
         const documentId = args.documentId === undefined ? undefined : text(args.documentId, '文档 id', 64), markdown = text(args.markdown, 'Markdown', 5 * 1024 * 1024), title = text(args.title ?? '修改文档', '标题', 160);
-        const doc = documentId ? findDocument(documentId) : undefined;
+        const doc = documentId ? await this.options.readDocument(documentId) : null;
         if (documentId && !doc) throw new PluginError('NOT_FOUND', '文档不存在');
         const expected = documentId ? text(args.expectedMarkdown, '原正文', 5 * 1024 * 1024) : '';
         if (doc && doc.markdown !== expected) throw new PluginError('CONFLICT', '文档已发生变化，请重新读取');
@@ -340,7 +339,7 @@ export class PluginHost {
         this.live(instance, signal);
         if (documentId) { await this.options.replaceDocument(documentId, markdown, expected); return { applied: true, documentId }; }
         const notebookId = text(args.notebookId, '笔记 id', 64);
-        if (!workspace().notebooks.some(book => book.id === notebookId)) throw new PluginError('NOT_FOUND', '目标笔记不存在');
+        if (!vault().notebooks.some(book => book.id === notebookId)) throw new PluginError('NOT_FOUND', '目标笔记不存在');
         const created = await this.options.createDocument(notebookId, title, markdown); return { applied: true, documentId: created.id };
       }
       case 'notifications.show': this.require(instance, 'ui'); this.options.notify(text(args.message, '消息', 300)); return null;
@@ -369,12 +368,6 @@ export class PluginHost {
         if (typeof key !== 'string' || !key) return { configured: false };
         await instance.services.call('plugin_secret_configure', { id: localId(args.id), origin, key }); return { configured: true };
       }
-      case 'panels.set': {
-        this.require(instance, 'panels'); const panelId = `${id}:${localId(args.id)}`;
-        if (instance.panels.size >= 6 && !instance.panels.has(panelId)) throw new PluginError('LIMIT_EXCEEDED', '最多 6 个面板');
-        instance.panels.set(panelId, { id: panelId, pluginId: id, title: text(args.title, '标题', 60), text: text(args.text, '内容', 20000) }); this.options.onStateChange(); return null;
-      }
-      case 'panels.close': this.require(instance, 'panels'); instance.panels.delete(`${id}:${localId(args.id)}`); this.options.onStateChange(); return null;
       default: throw new PluginError('UNSUPPORTED_API', '不支持此插件接口，请更新插件或 TypePro');
     }
   }

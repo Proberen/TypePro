@@ -1,22 +1,22 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { Check, ImagePlus, Notebook } from "lucide-react";
-import { resolveAsset } from "./lib/bridge";
-import "./appearance.css";
+import { resolveAssetUrl } from "./lib/bridge";
 
 export function NotebookCover({ cover, className = "" }: { cover?: string; className?: string }) {
   const [asset, setAsset] = useState<{ path: string; url: string } | null>(null);
   const preset = /^preset:([0-5])$/.exec(cover || "");
   const local = cover?.startsWith("../../assets/") ? cover : null;
+  const syncUrl = local ? (() => { const r = resolveAssetUrl(local); return typeof r === "string" ? r : null; })() : null;
   useEffect(() => {
-    if (!local) return;
+    if (!local || syncUrl) return;
     let active = true;
-    resolveAsset(local).then(url => { if (active) setAsset({ path: local, url }); }).catch(() => { if (active) setAsset(null); });
+    void Promise.resolve(resolveAssetUrl(local)).then(url => { if (active) setAsset({ path: local, url }); }).catch(() => { if (active) setAsset(null); });
     return () => { active = false; };
-  }, [local]);
-  const url = local && asset?.path === local ? asset.url : null;
+  }, [local, syncUrl]);
+  const url = syncUrl ?? (local && asset?.path === local ? asset.url : null);
   const index = preset ? Number(preset[1]) : 0;
   const style: CSSProperties | undefined = preset ? {
-    backgroundImage: 'url("/covers/typepro-covers.png")',
+    backgroundImage: 'url("/covers/typepro-covers.jpg")',
     backgroundSize: "300% 200%",
     backgroundPosition: `${(index % 3) * 50}% ${Math.floor(index / 3) * 100}%`,
   } : undefined;

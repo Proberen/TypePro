@@ -23,8 +23,6 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-regex = "1"
-mime_guess = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

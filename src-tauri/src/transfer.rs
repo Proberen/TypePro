@@ -12,7 +12,7 @@ pub struct Transfer(pub PluginHandle<tauri::Wry>);
 #[serde(rename_all = "camelCase")]
 struct WriteArgs {
     uri: String,
-    base64: String,
+    file_path: String,
 }
 #[cfg(target_os = "android")]
 #[derive(Serialize)]
@@ -35,31 +35,47 @@ fn check(window: &WebviewWindow, uri: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn write_transfer_uri(
     window: WebviewWindow,
-    uri: String,
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
+    let uri = request
+        .headers()
+        .get("x-transfer-uri")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("缺少目标文件 URI")?
+        .to_string();
     check(&window, &uri)?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => return Err("导出请求必须为原始二进制".into()),
+    };
     if bytes.len() > 128 * 1024 * 1024 {
         return Err("文件不能超过 128 MB".into());
     }
     #[cfg(target_os = "android")]
     {
-        use base64::Engine;
-        window
+        let cache = window.path().app_cache_dir().map_err(|e| e.to_string())?;
+        let tmp = cache.join(format!("transfer-{}.tmp", crate::validate::new_uuid()));
+        crate::validate::atomic_write(&tmp, bytes, true)?;
+        let res = window
             .state::<Transfer>()
             .0
             .run_mobile_plugin::<serde_json::Value>(
                 "writeTransfer",
                 WriteArgs {
                     uri,
-                    base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    file_path: tmp.to_string_lossy().into_owned(),
                 },
             )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&tmp);
+        res
     }
     #[cfg(not(target_os = "android"))]
-    Err("此接口仅用于 Android 文件导出".into())
+    {
+        let _ = bytes;
+        Err("此接口仅用于 Android 文件导出".into())
+    }
 }
 
 #[tauri::command]

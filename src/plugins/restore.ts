@@ -4,7 +4,7 @@ import { parseMarketCatalog, prepareMarketInstall, type MarketPlugin } from './m
 import { normalizePluginFiles, validatePlugin } from './packages.ts';
 
 export interface RestorePluginOptions {
-  getWorkspace: () => Workspace | null;
+  getWorkspace: () => Pick<Workspace, 'plugins' | 'extensions'> | null;
   apply: (plugins: InstalledPlugin[]) => Promise<void>;
   isCancelled?: () => boolean;
   download?: (entry: MarketPlugin) => Promise<Uint8Array>;
@@ -35,7 +35,7 @@ export async function restoreSyncedPlugins(options: RestorePluginOptions): Promi
   const records = [...(options.getWorkspace()?.extensions?.installs ?? [])]
     .sort((a, b) => Number(!!b.deleted) - Number(!!a.deleted));
   const download = options.download ?? (async (entry: MarketPlugin) => new Uint8Array(
-    await command<number[]>('plugin_market_restore', { entry }),
+    await command<ArrayBuffer>('plugin_market_restore', { entry }),
   ));
 
   for (const record of records) {

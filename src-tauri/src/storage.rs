@@ -1,14 +1,7 @@
+use crate::{plugin_market, validate};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::{Cursor, Read, Write},
-    path::{Path, PathBuf},
-    sync::LazyLock,
-};
-use uuid::Uuid;
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File}, io::{Cursor, Read, Write}, path::{Path, PathBuf}};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 type Result<T> = std::result::Result<T, String>;
@@ -17,396 +10,264 @@ const MAX_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_DOC: usize = 16 * 1024 * 1024;
 const MAX_ASSET: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 10_000;
-static EXTENSION_TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$").unwrap());
-static PLUGIN_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$").unwrap());
-static PLUGIN_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.(?:js|css|json|txt|md|svg)$").unwrap());
-pub(crate) static ASSET_REFERENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.\./\.\./assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[A-Za-z0-9]{1,12}").unwrap());
+pub(crate) const MAX_EXTENSIONS: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Document {
-    pub id: String,
-    pub title: String,
-    pub markdown: String,
-    pub updated_at: String,
-}
+pub struct Document { pub id: String, pub title: String, pub markdown: String, pub updated_at: String }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Notebook {
-    pub id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cover: Option<String>,
-    pub documents: Vec<Document>,
-}
+pub struct Notebook { pub id: String, pub name: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub cover: Option<String>, pub documents: Vec<Document> }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginManifest {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    pub api_version: u8,
-    pub permissions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub network_origins: Vec<String>,
+    pub id: String, pub name: String, pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub description: Option<String>,
+    pub api_version: u8, pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub network_origins: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct PluginMarket {
-    pub sha256: String,
-    pub size: usize,
-    #[serde(rename = "downloadUrl")]
-    pub download_url: String,
-}
+pub struct PluginMarket { pub sha256: String, pub size: usize, #[serde(rename = "downloadUrl")] pub download_url: String }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Plugin {
-    pub manifest: PluginManifest,
-    pub code: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub files: BTreeMap<String, String>,
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub market: Option<PluginMarket>,
+    pub manifest: PluginManifest, pub code: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub files: BTreeMap<String, String>,
+    pub enabled: bool, #[serde(default, skip_serializing_if = "Option::is_none")] pub market: Option<PluginMarket>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExtensionEntry {
-    #[serde(rename = "pluginId")]
-    pub plugin_id: String,
-    pub key: String,
-    pub value: serde_json::Value,
-    #[serde(rename = "updatedAt")]
-    pub updated_at: String,
-    #[serde(rename = "deviceId")]
-    pub device_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deleted: Option<bool>,
+    pub plugin_id: String, pub key: String, pub value: serde_json::Value, pub updated_at: String, pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub deleted: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginInstallation {
-    pub id: String,
-    pub manifest: PluginManifest,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub download_url: Option<String>,
-    pub updated_at: String,
-    pub device_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deleted: Option<bool>,
+    pub id: String, pub manifest: PluginManifest, pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub files: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub download_url: Option<String>,
+    pub updated_at: String, pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub deleted: Option<bool>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct ExtensionState {
-    pub entries: Vec<ExtensionEntry>,
-    pub installs: Vec<PluginInstallation>,
-}
+pub struct ExtensionState { pub entries: Vec<ExtensionEntry>, pub installs: Vec<PluginInstallation> }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Workspace {
-    pub version: u8,
-    pub notebooks: Vec<Notebook>,
-    pub plugins: Vec<Plugin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extensions: Option<ExtensionState>,
+    pub version: u8, pub notebooks: Vec<Notebook>, pub plugins: Vec<Plugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub extensions: Option<ExtensionState>,
 }
-impl Default for Workspace {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            notebooks: vec![],
-            plugins: vec![],
-            extensions: None,
-        }
-    }
-}
+impl Default for Workspace { fn default() -> Self { Self { version: 1, notebooks: vec![], plugins: vec![], extensions: None } } }
 #[derive(Serialize)]
-pub struct TransferFile {
-    pub name: String,
-    pub bytes: Vec<u8>,
-}
+pub struct TransferFile { pub name: String, pub bytes: Vec<u8> }
 #[derive(Serialize)]
-pub struct Asset {
-    pub path: String,
-    pub url: String,
-}
+pub struct Asset { pub path: String, pub url: String }
 #[derive(Clone, Debug)]
-pub struct SyncFile {
-    pub path: String,
-    pub bytes: Vec<u8>,
-}
+pub struct SyncFile { pub path: String, pub bytes: Vec<u8> }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct NotebookLocation {
-    pub path: String,
-    pub custom: bool,
-}
-// Deliberately separate from Workspace, Index and Manifest: absolute paths belong to this Mac.
+pub struct NotebookLocation { pub path: String, pub custom: bool }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Locations {
-    version: u8,
-    notebooks: BTreeMap<String, PathBuf>,
-}
+struct Locations { version: u8, notebooks: BTreeMap<String, PathBuf> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LocationOwner {
-    version: u8,
-    notebook: String,
-}
-#[derive(Serialize, Deserialize)]
+struct LocationOwner { version: u8, notebook: String }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DocumentIndex {
-    id: String,
-    title: String,
-    updated_at: String,
+pub struct DocumentIndex { pub id: String, pub title: String, pub updated_at: String }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotebookIndex { pub id: String, pub name: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub cover: Option<String>, pub documents: Vec<DocumentIndex> }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultIndex {
+    pub version: u8, pub notebooks: Vec<NotebookIndex>,
+    #[serde(default)] pub plugins: Vec<Plugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub extensions: Option<ExtensionState>,
+}
+impl Default for VaultIndex { fn default() -> Self { Self { version: 1, notebooks: vec![], plugins: vec![], extensions: None } } }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlimIndex {
+    version: u8, notebooks: Vec<NotebookIndex>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] plugins: Vec<Plugin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] extensions: Option<ExtensionState>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NotebookIndex {
-    id: String,
-    name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cover: Option<String>,
-    documents: Vec<DocumentIndex>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
-    version: u8,
-    notebooks: Vec<NotebookIndex>,
-    plugins: Vec<Plugin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    extensions: Option<ExtensionState>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    format: String,
-    version: u8,
-    notebooks: Vec<NotebookIndex>,
+struct Manifest { format: String, version: u8, notebooks: Vec<NotebookIndex> }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit { pub id: String, pub notebook_id: String, pub notebook: String, pub title: String, pub updated_at: String, pub snippet: String, pub match_in_body: bool }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResult { pub results: Vec<SearchHit>, pub has_more: bool }
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum VaultOp {
+    CreateNotebook { id: String, name: String, cover: Option<String> },
+    RenameNotebook { #[serde(rename = "notebookId")] notebook_id: String, name: String },
+    SetCover { #[serde(rename = "notebookId")] notebook_id: String, cover: Option<String> },
+    DeleteNotebook { #[serde(rename = "notebookId")] notebook_id: String },
+    CreateDocument { #[serde(rename = "notebookId")] notebook_id: String, id: String, title: String, markdown: String, #[serde(rename = "updatedAt")] updated_at: String },
+    MoveDocument { #[serde(rename = "fromNotebookId")] from_notebook_id: String, #[serde(rename = "toNotebookId")] to_notebook_id: String, #[serde(rename = "documentId")] document_id: String },
+    DeleteDocument { #[serde(rename = "notebookId")] notebook_id: String, #[serde(rename = "documentId")] document_id: String },
+    SavePlugins { plugins: Vec<Plugin>, extensions: Option<ExtensionState> },
+    SaveExtensions { extensions: Option<ExtensionState> },
+    PutExtensionEntry { entry: ExtensionEntry },
+    RemoveExtensionEntry { #[serde(rename = "pluginId")] plugin_id: String, key: String, #[serde(rename = "updatedAt")] updated_at: String, #[serde(rename = "deviceId")] device_id: String },
 }
 
-pub struct Storage {
-    pub root: PathBuf,
+pub struct Storage { pub root: PathBuf }
+
+fn err(e: impl std::fmt::Display) -> String { e.to_string() }
+fn id() -> String { validate::new_uuid() }
+fn valid_id(value: &str) -> Result<()> { validate::valid_id(value) }
+fn document_path(notebook: &str, document: &str) -> String { format!("notebooks/{notebook}/{document}.md") }
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> { validate::atomic_write(path, bytes, false) }
+fn read_limited(path: &Path, max: usize) -> Result<Vec<u8>> { validate::read_limited(path, max) }
+fn asset_name(reference: &str) -> Result<&str> { validate::asset_name_from_ref(reference) }
+fn asset_references(markdown: &str) -> BTreeSet<String> { validate::find_asset_references(markdown) }
+fn cover_asset(cover: Option<&str>) -> Result<Option<&str>> { validate::cover_asset(cover) }
+fn extension(name: &str) -> String {
+    Path::new(name).extension().and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin").to_ascii_lowercase()
 }
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
+fn data_uri(name: &str, bytes: &[u8]) -> String { format!("data:{};base64,{}", validate::mime_for_name(name), STANDARD.encode(bytes)) }
+pub fn asset_protocol_url(name: &str) -> String {
+    if cfg!(target_os = "android") { format!("http://typepro-asset.localhost/{name}") } else { format!("typepro-asset://localhost/{name}") }
 }
-fn id() -> String {
-    Uuid::new_v4().to_string()
+fn filename(title: &str) -> String {
+    let name: String = title.chars().filter(|c| !c.is_control() && !"/\\:*?\"<>|".contains(*c)).take(80).collect();
+    if name.trim().is_empty() { "未命名".into() } else { name.trim().to_string() }
 }
-fn valid_id(value: &str) -> Result<()> {
-    let parsed = Uuid::parse_str(value).map_err(|_| "无效的笔记标识".to_string())?;
-    if parsed.to_string() != value {
-        return Err("笔记标识必须为标准 UUID".into());
+
+fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(c) = component else { return Err("存储路径不能包含跳转目录".into()) };
+        path.push(c);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => return Err("笔记存储目录中不能使用符号链接".into()),
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(err(e)),
+        }
     }
-    Ok(())
+    Ok(path)
 }
-fn document_path(notebook: &str, document: &str) -> String {
-    format!("notebooks/{notebook}/{document}.md")
+
+#[cfg(not(target_os = "android"))]
+fn publish_new_file(source: &Path, target: &Path) -> std::io::Result<()> { fs::hard_link(source, target) }
+#[cfg(target_os = "android")]
+fn publish_new_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let (s, t) = (CString::new(source.as_os_str().as_bytes())?, CString::new(target.as_os_str().as_bytes())?);
+    let r = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, s.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
-pub(crate) const MAX_EXTENSIONS: usize = 32 * 1024 * 1024;
-fn plugin_identifier(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (3..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(b))
-        && !matches!(value, "__proto__" | "prototype" | "constructor")
-}
+
 fn extension_time(value: &str, device: &str) -> Result<()> {
     valid_id(device)?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| "插件同步时间无效")?;
-    if value.len() > 40
-        || !EXTENSION_TIME.is_match(value)
-        || parsed
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            .get(..19)
-            != value.get(..19)
-    {
-        return Err("插件同步时间无效".into());
-    }
+    if !validate::valid_utc_timestamp(value) { return Err("插件同步时间无效".into()); }
     Ok(())
 }
 fn extension_json(value: &serde_json::Value, depth: usize) -> Result<()> {
-    if depth > 64 {
-        return Err("插件数据嵌套过深".into());
-    }
+    if depth > 64 { return Err("插件数据嵌套过深".into()); }
     match value {
-        serde_json::Value::Array(items) => {
-            for item in items {
-                extension_json(item, depth + 1)?;
-            }
-        }
-        serde_json::Value::Object(items) => {
-            for (key, item) in items {
-                if matches!(key.as_str(), "__proto__" | "prototype" | "constructor") {
-                    return Err("插件数据含保留字段".into());
-                }
-                extension_json(item, depth + 1)?;
-            }
-        }
+        serde_json::Value::Array(items) => for i in items { extension_json(i, depth + 1)?; },
+        serde_json::Value::Object(items) => for (k, i) in items {
+            if matches!(k.as_str(), "__proto__" | "prototype" | "constructor") { return Err("插件数据含保留字段".into()); }
+            extension_json(i, depth + 1)?;
+        },
         _ => {}
     }
     Ok(())
 }
-fn validate_plugin_manifest(manifest: &PluginManifest) -> Result<()> {
-    if !plugin_identifier(&manifest.id)
-        || manifest.name.trim().is_empty()
-        || manifest.name.chars().count() > 60
-        || manifest.version.len() > 40
-        || !PLUGIN_VERSION.is_match(&manifest.version)
-        || ![1, 2, 3].contains(&manifest.api_version)
-        || manifest
-            .description
-            .as_ref()
-            .is_some_and(|s| s.chars().count() > 300)
-        || manifest.permissions.len() > 64
-    {
-        return Err("同步插件清单无效".into());
-    }
-    if manifest.network_origins.len() > 32 || (!manifest.network_origins.is_empty()
-        && (manifest.api_version != 3 || !manifest.permissions.iter().any(|p| p == "network"))) {
+fn validate_extension_entry(entry: &ExtensionEntry) -> Result<()> {
+    let key = entry.key.as_bytes();
+    if !validate::valid_plugin_id(&entry.plugin_id) || key.is_empty() || key.len() > 128 || !key[0].is_ascii_alphanumeric()
+        || !key.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+        || matches!(entry.key.as_str(), "__proto__" | "prototype" | "constructor")
+        || (entry.deleted == Some(true) && !entry.value.is_null())
+    { return Err("插件同步数据无效或重复".into()); }
+    extension_time(&entry.updated_at, &entry.device_id)?;
+    extension_json(&entry.value, 0)
+}
+fn validate_plugin_manifest(m: &PluginManifest) -> Result<()> {
+    if !validate::valid_plugin_id(&m.id) || m.name.trim().is_empty() || m.name.chars().count() > 60
+        || !validate::valid_semver(&m.version, false) || ![1, 2, 3].contains(&m.api_version)
+        || m.description.as_ref().is_some_and(|s| s.chars().count() > 300) || m.permissions.len() > 64
+    { return Err("同步插件清单无效".into()); }
+    if m.network_origins.len() > 32 || (!m.network_origins.is_empty() && (m.api_version != 3 || !m.permissions.iter().any(|p| p == "network"))) {
         return Err("同步插件网络来源无效".into());
     }
     let mut origins = BTreeSet::new();
-    for value in &manifest.network_origins {
-        let url = reqwest::Url::parse(value).map_err(|_| "插件网络来源无效")?;
-        let origin = url.origin().ascii_serialization();
-        if value.contains('*') || url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty()
-            || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
-            || url.path() != "/" || (value != &origin && value != &format!("{origin}/"))
-            || !origins.insert(origin) {
-            return Err("插件网络来源必须为唯一 HTTPS 来源".into());
-        }
-    }
-    if serde_json::to_vec(manifest).map_err(err)?.len() > 16 * 1024 { return Err("插件清单超过 16 KiB".into()); }
-    let mut permissions = BTreeSet::new();
-    for permission in &manifest.permissions {
-        if permission.is_empty()
-            || permission.len() > 64
-            || !permission.as_bytes()[0].is_ascii_lowercase()
-            || !permission
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
-            || !permissions.insert(permission)
-        {
-            return Err("同步插件权限无效".into());
-        }
+    for v in &m.network_origins { if !origins.insert(validate::canonical_https_origin(v)?) { return Err("插件网络来源必须为唯一 HTTPS 来源".into()); } }
+    if serde_json::to_vec(m).map_err(err)?.len() > 16 * 1024 { return Err("插件清单超过 16 KiB".into()); }
+    let mut perms = BTreeSet::new();
+    for p in &m.permissions {
+        if p.is_empty() || p.len() > 64 || !p.as_bytes()[0].is_ascii_lowercase()
+            || !p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b)) || !perms.insert(p)
+        { return Err("同步插件权限无效".into()); }
     }
     Ok(())
 }
-fn validate_plugin_files(files: &BTreeMap<String, String>, api_version: u8, code: &str, manifest: &PluginManifest) -> Result<()> {
-    if files.len() > 126 || (!files.is_empty() && api_version != 3) {
-        return Err("插件资源需要 API 3 且最多 126 个文件".into());
-    }
-    let mut total = code.len() + serde_json::to_vec(manifest).map_err(err)?.len();
-    for (path, value) in files {
-        if path.len() > 200 || !PLUGIN_PATH.is_match(path)
-            || path.split('/').any(|part| part.is_empty() || matches!(part, "." | ".." | "__proto__" | "prototype" | "constructor"))
-            || value.len() > 4 * 1024 * 1024 {
-            return Err("插件资源路径或大小无效".into());
-        }
-        total = total.saturating_add(value.len());
+fn validate_plugin_files(files: &BTreeMap<String, String>, api_version: u8, code: &str, m: &PluginManifest) -> Result<()> {
+    if files.len() > 126 || (!files.is_empty() && api_version != 3) { return Err("插件资源需要 API 3 且最多 126 个文件".into()); }
+    let mut total = code.len() + serde_json::to_vec(m).map_err(err)?.len();
+    for (p, v) in files {
+        if !validate::valid_plugin_path(p) || v.len() > 4 * 1024 * 1024 { return Err("插件资源路径或大小无效".into()); }
+        total = total.saturating_add(v.len());
     }
     if total > 8 * 1024 * 1024 { return Err("插件内容超过 8 MiB".into()); }
     Ok(())
 }
+fn validate_plugins(plugins: &[Plugin]) -> Result<()> {
+    if plugins.len() > 100 { return Err("插件数量过多".into()); }
+    let mut ids = BTreeSet::new();
+    for p in plugins {
+        validate_plugin_manifest(&p.manifest)?;
+        validate_plugin_files(&p.files, p.manifest.api_version, &p.code, &p.manifest)?;
+        if p.code.len() > 512 * 1024 || !ids.insert(&p.manifest.id) { return Err("插件记录无效".into()); }
+    }
+    Ok(())
+}
 pub(crate) fn validate_extensions(state: &ExtensionState) -> Result<()> {
-    if state.entries.len() > 20000
-        || state.installs.len() > 128
-        || serde_json::to_vec(state).map_err(err)?.len() > MAX_EXTENSIONS
-    {
+    if state.entries.len() > 20000 || state.installs.len() > 128 || serde_json::to_vec(state).map_err(err)?.len() > MAX_EXTENSIONS {
         return Err("插件数据超过同步容量限制".into());
     }
     let mut entries = BTreeSet::new();
-    for entry in &state.entries {
-        let key = entry.key.as_bytes();
-        if !plugin_identifier(&entry.plugin_id)
-            || key.is_empty()
-            || key.len() > 128
-            || !key[0].is_ascii_alphanumeric()
-            || !key
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-            || matches!(
-                entry.key.as_str(),
-                "__proto__" | "prototype" | "constructor"
-            )
-            || !entries.insert((&entry.plugin_id, &entry.key))
-            || (entry.deleted == Some(true) && !entry.value.is_null())
-        {
-            return Err("插件同步数据无效或重复".into());
-        }
-        extension_time(&entry.updated_at, &entry.device_id)?;
-        extension_json(&entry.value, 0)?;
+    for e in &state.entries {
+        if !entries.insert((&e.plugin_id, &e.key)) { return Err("插件同步数据无效或重复".into()); }
+        validate_extension_entry(e)?;
     }
     let mut installs = BTreeSet::new();
-    for install in &state.installs {
-        validate_plugin_manifest(&install.manifest)?;
-        extension_time(&install.updated_at, &install.device_id)?;
-        if install.id != install.manifest.id || !installs.insert(&install.id) {
-            return Err("插件安装记录无效或重复".into());
-        }
-        match install.source.as_str() {
+    for inst in &state.installs {
+        validate_plugin_manifest(&inst.manifest)?;
+        extension_time(&inst.updated_at, &inst.device_id)?;
+        if inst.id != inst.manifest.id || !installs.insert(&inst.id) { return Err("插件安装记录无效或重复".into()); }
+        match inst.source.as_str() {
             "local" => {
-                let code = install.code.as_deref().ok_or("本地插件缺少代码")?;
-                if let Some(files) = &install.files { validate_plugin_files(files, install.manifest.api_version, code, &install.manifest)?; }
-                if code.len() > 512 * 1024
-                    || (install.deleted != Some(true) && code.trim().is_empty())
-                    || install.sha256.is_some()
-                    || install.size.is_some()
-                    || install.download_url.is_some()
-                {
-                    return Err("本地插件同步信息无效".into());
-                }
+                let code = inst.code.as_deref().ok_or("本地插件缺少代码")?;
+                if let Some(files) = &inst.files { validate_plugin_files(files, inst.manifest.api_version, code, &inst.manifest)?; }
+                if code.len() > 512 * 1024 || (inst.deleted != Some(true) && code.trim().is_empty())
+                    || inst.sha256.is_some() || inst.size.is_some() || inst.download_url.is_some()
+                { return Err("本地插件同步信息无效".into()); }
             }
             "market" => {
-                let hash = install.sha256.as_deref().ok_or("市场插件缺少校验信息")?;
-                let url = reqwest::Url::parse(
-                    install
-                        .download_url
-                        .as_deref()
-                        .ok_or("市场插件缺少下载地址")?,
-                )
-                .map_err(|_| "插件下载地址无效")?;
-                let path = url
-                    .path()
-                    .strip_prefix("/Proberen/typepro-plugins/releases/download/")
-                    .ok_or("插件下载地址不受支持")?;
-                let parts: Vec<_> = path.split('/').collect();
-                if install.code.is_some()
-                    || install.files.is_some()
-                    || hash.len() != 64
-                    || !hash
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                    || !install.size.is_some_and(|s| s > 0 && s <= 8 * 1024 * 1024)
-                    || url.as_str().len() > 2048
-                    || url.scheme() != "https"
-                    || url.host_str() != Some("github.com")
-                    || url.port().is_some()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || parts.len() != 2
-                    || parts.iter().any(|part| part.is_empty())
-                    || !parts[1].ends_with(".zip")
-                {
+                let hash = inst.sha256.as_deref().ok_or("市场插件缺少校验信息")?;
+                plugin_market::release_url(inst.download_url.as_deref().ok_or("市场插件缺少下载地址")?).map_err(|_| "市场插件同步信息无效")?;
+                if inst.code.is_some() || inst.files.is_some() || !validate::valid_sha256(hash, true) || !inst.size.is_some_and(|s| s > 0 && s <= 8 * 1024 * 1024) {
                     return Err("市场插件同步信息无效".into());
                 }
             }
@@ -415,386 +276,373 @@ pub(crate) fn validate_extensions(state: &ExtensionState) -> Result<()> {
     }
     Ok(())
 }
-fn index_of(workspace: &Workspace) -> Index {
-    Index {
-        version: workspace.version,
-        notebooks: workspace
-            .notebooks
-            .iter()
-            .map(|n| NotebookIndex {
-                id: n.id.clone(),
-                name: n.name.clone(),
-                cover: n.cover.clone(),
-                documents: n
-                    .documents
-                    .iter()
-                    .map(|d| DocumentIndex {
-                        id: d.id.clone(),
-                        title: d.title.clone(),
-                        updated_at: d.updated_at.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-        plugins: workspace.plugins.clone(),
-        extensions: workspace.extensions.clone(),
-    }
+fn index_of(workspace: &Workspace) -> Vec<NotebookIndex> {
+    workspace.notebooks.iter().map(|n| NotebookIndex {
+        id: n.id.clone(), name: n.name.clone(), cover: n.cover.clone(),
+        documents: n.documents.iter().map(|d| DocumentIndex { id: d.id.clone(), title: d.title.clone(), updated_at: d.updated_at.clone() }).collect(),
+    }).collect()
 }
-pub(crate) fn validate(workspace: &Workspace) -> Result<()> {
-    if workspace.version != 1 {
-        return Err("不支持的笔记版本".into());
-    }
-    if workspace.notebooks.len() > 1000 {
-        return Err("笔记本数量过多".into());
-    }
-    let mut ids = BTreeSet::new();
-    let mut count = 0;
-    let mut total = 0usize;
-    for notebook in &workspace.notebooks {
-        valid_id(&notebook.id)?;
-        cover_asset(notebook.cover.as_deref())?;
-        if !ids.insert(&notebook.id) || notebook.name.len() > 1024 {
-            return Err("笔记本标识重复或名称过长".into());
-        }
-        for document in &notebook.documents {
-            valid_id(&document.id)?;
-            count += 1;
-            total += document.markdown.len();
-            if !ids.insert(&document.id)
-                || document.title.len() > 1024
-                || document.updated_at.len() > 128
-            {
-                return Err("文档标识重复或标题过长".into());
-            }
-            if document.markdown.len() > MAX_DOC {
-                return Err("单篇文档不能超过 16 MB".into());
-            }
+pub(crate) fn validate(ws: &Workspace) -> Result<()> {
+    if ws.version != 1 { return Err("不支持的笔记版本".into()); }
+    if ws.notebooks.len() > 1000 { return Err("笔记本数量过多".into()); }
+    let (mut ids, mut count, mut total) = (BTreeSet::new(), 0usize, 0usize);
+    for nb in &ws.notebooks {
+        valid_id(&nb.id)?; cover_asset(nb.cover.as_deref())?;
+        if !ids.insert(&nb.id) || nb.name.len() > 1024 { return Err("笔记本标识重复或名称过长".into()); }
+        for d in &nb.documents {
+            valid_id(&d.id)?; count += 1; total += d.markdown.len();
+            if !ids.insert(&d.id) || d.title.len() > 1024 || d.updated_at.len() > 128 { return Err("文档标识重复或标题过长".into()); }
+            if d.markdown.len() > MAX_DOC { return Err("单篇文档不能超过 16 MB".into()); }
         }
     }
-    if count > 5000 || total as u64 > MAX_TOTAL {
-        return Err("笔记库超过容量限制".into());
-    }
-    let mut plugin_ids = BTreeSet::new();
-    if workspace.plugins.len() > 100 {
-        return Err("插件数量过多".into());
-    }
-    for plugin in &workspace.plugins {
-        validate_plugin_manifest(&plugin.manifest)?;
-        validate_plugin_files(&plugin.files, plugin.manifest.api_version, &plugin.code, &plugin.manifest)?;
-        if ![1, 2, 3].contains(&plugin.manifest.api_version)
-            || plugin.code.len() > 512 * 1024
-            || plugin.manifest.id.len() > 128
-            || plugin.manifest.id.is_empty()
-            || !plugin_ids.insert(&plugin.manifest.id)
-        {
-            return Err("插件记录无效".into());
-        }
-    }
-    if let Some(extensions) = &workspace.extensions {
-        validate_extensions(extensions)?;
-    }
+    if count > 5000 || total as u64 > MAX_TOTAL { return Err("笔记库超过容量限制".into()); }
+    validate_plugins(&ws.plugins)?;
+    if let Some(ext) = &ws.extensions { validate_extensions(ext)?; }
     Ok(())
 }
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or("无效的文件目录")?;
-    fs::create_dir_all(parent).map_err(err)?;
-    let temporary = parent.join(format!(".{}.tmp", id()));
-    let result = (|| {
-        let mut file = File::create(&temporary).map_err(err)?;
-        file.write_all(bytes).map_err(err)?;
-        file.sync_all().map_err(err)?;
-        fs::rename(&temporary, path).map_err(err)?;
-        #[cfg(unix)]
-        File::open(parent).and_then(|f| f.sync_all()).map_err(err)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+fn notebook_references(nb: &Notebook) -> Result<BTreeSet<String>> {
+    let mut refs = BTreeSet::new();
+    if let Some(c) = cover_asset(nb.cover.as_deref())? { refs.insert(c.to_string()); }
+    for d in &nb.documents { refs.extend(asset_references(&d.markdown)); }
+    Ok(refs)
 }
-#[cfg(not(target_os = "android"))]
-fn publish_new_file(source: &Path, target: &Path) -> std::io::Result<()> {
-    fs::hard_link(source, target)
-}
-#[cfg(target_os = "android")]
-fn publish_new_file(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let target = CString::new(target.as_os_str().as_bytes())?;
-    // Android denies hard links in the app sandbox. Use the kernel operation so
-    // API 26 devices do not depend on a newer Bionic renameat2 symbol.
-    // SAFETY: both paths remain valid NUL-terminated strings for the syscall.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-fn read_limited(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let mut file = File::open(path).map_err(err)?;
-    if file.metadata().map_err(err)?.len() > max as u64 {
-        return Err("文件超过容量限制".into());
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(err)?;
-    if bytes.len() > max {
-        return Err("文件超过容量限制".into());
-    }
-    Ok(bytes)
-}
-fn asset_name(reference: &str) -> Result<&str> {
-    let name = reference
-        .strip_prefix("../../assets/")
-        .ok_or("无效的附件路径")?;
-    let (stem, extension) = name.rsplit_once('.').ok_or("无效的附件名称")?;
-    valid_id(stem)?;
-    if extension.is_empty()
-        || extension.len() > 12
-        || !extension.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Err("无效的附件格式".into());
-    }
-    Ok(name)
-}
-fn asset_references(markdown: &str) -> BTreeSet<String> {
-    ASSET_REFERENCE
-        .find_iter(markdown)
-        .map(|m| m.as_str().to_string())
-        .collect()
-}
-fn cover_asset(cover: Option<&str>) -> Result<Option<&str>> {
-    let Some(cover) = cover else {
-        return Ok(None);
-    };
-    if matches!(
-        cover,
-        "preset:0" | "preset:1" | "preset:2" | "preset:3" | "preset:4" | "preset:5"
-    ) {
-        return Ok(None);
-    }
-    asset_name(cover).map_err(|_| "无效的笔记本封面".to_string())?;
-    Ok(Some(cover))
-}
-fn extension(name: &str) -> String {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("bin")
-        .to_ascii_lowercase()
-}
-fn data_uri(name: &str, bytes: &[u8]) -> String {
-    format!(
-        "data:{};base64,{}",
-        mime_guess::from_path(name).first_or_octet_stream(),
-        STANDARD.encode(bytes)
-    )
-}
-fn filename(title: &str) -> String {
-    let name: String = title
-        .chars()
-        .filter(|c| !c.is_control() && !"/\\:*?\"<>|".contains(*c))
-        .take(80)
-        .collect();
-    if name.trim().is_empty() {
-        "未命名".into()
-    } else {
-        name.trim().to_string()
-    }
-}
-
-fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        let std::path::Component::Normal(component) = component else {
-            return Err("存储路径不能包含跳转目录".into());
-        };
-        path.push(component);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err("笔记存储目录中不能使用符号链接".into());
-            }
-            Ok(_) => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(err(error)),
-        }
-    }
-    Ok(path)
-}
-
-fn notebook_references(notebook: &Notebook) -> Result<BTreeSet<String>> {
-    let mut references = BTreeSet::new();
-    if let Some(cover) = cover_asset(notebook.cover.as_deref())? {
-        references.insert(cover.to_string());
-    }
-    for document in &notebook.documents {
-        references.extend(asset_references(&document.markdown));
-    }
-    Ok(references)
+fn make_snippet(markdown: &str, needle_lower: &str) -> Option<String> {
+    let lower = markdown.to_lowercase();
+    let prefix_chars = lower[..lower.find(needle_lower)?].chars().count();
+    let chars: Vec<char> = markdown.chars().collect();
+    let (start, end) = (prefix_chars.saturating_sub(36), (prefix_chars + needle_lower.chars().count() + 84).min(chars.len()));
+    let clean = chars[start..end].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    if start > 0 { out.push('…'); }
+    out.push_str(&clean);
+    if end < chars.len() { out.push('…'); }
+    Some(out.chars().take(280).collect())
 }
 
 impl Storage {
-    pub fn new(root: PathBuf) -> Self {
-        Self {
-            root: fs::canonicalize(&root).unwrap_or(root),
-        }
-    }
+    pub fn new(root: PathBuf) -> Self { Self { root: fs::canonicalize(&root).unwrap_or(root) } }
     fn locations(&self) -> Result<Locations> {
         let path = checked_path(&self.root, Path::new("locations.json"))?;
-        if !path.exists() {
-            return Ok(Locations {
-                version: 1,
-                ..Locations::default()
-            });
+        if !path.exists() { return Ok(Locations { version: 1, ..Locations::default() }); }
+        let loc: Locations = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?).map_err(|e| format!("本机目录设置无法读取，已保留原文件：{e}"))?;
+        if loc.version != 1 || loc.notebooks.len() > 1000 { return Err("不支持的本机目录设置".into()); }
+        for (nb, p) in &loc.notebooks {
+            valid_id(nb)?;
+            if !p.is_absolute() { return Err("本机目录设置中包含无效路径".into()); }
         }
-        let locations: Locations = serde_json::from_slice(&read_limited(&path, 1024 * 1024)?)
-            .map_err(|e| format!("本机目录设置无法读取，已保留原文件：{e}"))?;
-        if locations.version != 1 || locations.notebooks.len() > 1000 {
-            return Err("不支持的本机目录设置".into());
-        }
-        for (notebook, path) in &locations.notebooks {
-            valid_id(notebook)?;
-            if !path.is_absolute() {
-                return Err("本机目录设置中包含无效路径".into());
-            }
-        }
-        Ok(locations)
+        Ok(loc)
     }
     fn notebook_root(&self, notebook: &str, locations: &Locations) -> Result<PathBuf> {
-        let Some(path) = locations.notebooks.get(notebook) else {
-            return Ok(self.root.clone());
-        };
-        let canonical = fs::canonicalize(path)
-            .map_err(|e| format!("笔记目录不可用：{}（{e}）", path.display()))?;
-        if &canonical != path {
+        let Some(path) = locations.notebooks.get(notebook) else { return Ok(self.root.clone()) };
+        if &fs::canonicalize(path).map_err(|e| format!("笔记目录不可用：{}（{e}）", path.display()))? != path {
             return Err("笔记目录位置已变化，请恢复原目录后重试".into());
         }
-        let owner: LocationOwner = serde_json::from_slice(&read_limited(
-            &checked_path(path, Path::new(".typepro-notebook.json"))?,
-            4096,
-        )?)
-        .map_err(|_| "笔记目录标识损坏，已保留原文件".to_string())?;
-        if owner.version != 1 || owner.notebook != notebook {
-            return Err("笔记目录与当前笔记不匹配，已保留原文件".into());
-        }
+        let owner: LocationOwner = serde_json::from_slice(&read_limited(&checked_path(path, Path::new(".typepro-notebook.json"))?, 4096)?)
+            .map_err(|_| "笔记目录标识损坏，已保留原文件".to_string())?;
+        if owner.version != 1 || owner.notebook != notebook { return Err("笔记目录与当前笔记不匹配，已保留原文件".into()); }
         Ok(path.clone())
     }
     fn asset_bytes(&self, reference: &str, locations: &Locations) -> Result<Vec<u8>> {
-        self.find_asset(reference, locations)?
-            .ok_or_else(|| format!("找不到笔记引用的附件：{reference}"))
+        self.find_asset(reference, locations)?.ok_or_else(|| format!("找不到笔记引用的附件：{reference}"))
     }
     fn find_asset(&self, reference: &str, locations: &Locations) -> Result<Option<Vec<u8>>> {
-        let name = asset_name(reference)?;
-        let relative = Path::new("assets").join(name);
+        let relative = Path::new("assets").join(asset_name(reference)?);
         let global = checked_path(&self.root, &relative)?;
-        if global.exists() {
-            return read_limited(&global, MAX_ASSET).map(Some);
-        }
-        // Externally edited Markdown can introduce an attachment that exists only beside it.
-        for notebook in locations.notebooks.keys() {
-            let Ok(root) = self.notebook_root(notebook, locations) else {
-                continue;
-            };
-            let path = checked_path(&root, &relative)?;
-            if path.exists() {
-                return read_limited(&path, MAX_ASSET).map(Some);
-            }
+        if global.exists() { return read_limited(&global, MAX_ASSET).map(Some); }
+        for nb in locations.notebooks.keys() {
+            let Ok(root) = self.notebook_root(nb, locations) else { continue };
+            let p = checked_path(&root, &relative)?;
+            if p.exists() { return read_limited(&p, MAX_ASSET).map(Some); }
         }
         Ok(None)
     }
-    fn copy_assets(
-        &self,
-        notebook: &Notebook,
-        root: &Path,
-        locations: &Locations,
-        require_all: bool,
-    ) -> Result<()> {
-        for reference in notebook_references(notebook)? {
-            let name = asset_name(&reference)?;
-            let Some(bytes) = self.find_asset(&reference, locations)? else {
-                if require_all {
-                    return Err(format!("找不到笔记引用的附件：{name}"));
-                }
-                // An already missing image must not prevent saving unrelated legacy Markdown.
+    fn copy_asset_refs(&self, refs: &BTreeSet<String>, root: &Path, locations: &Locations, require_all: bool) -> Result<()> {
+        for r in refs {
+            let name = asset_name(r)?;
+            let target = checked_path(root, &Path::new("assets").join(name))?;
+            if root == self.root && target.exists() { continue; }
+            let Some(bytes) = self.find_asset(r, locations)? else {
+                if require_all { return Err(format!("找不到笔记引用的附件：{name}")); }
                 continue;
             };
-            let target = checked_path(root, &Path::new("assets").join(name))?;
             if target.exists() {
-                if read_limited(&target, MAX_ASSET)? != bytes {
-                    return Err(format!("附件名称冲突，未覆盖原文件：{name}"));
-                }
-            } else {
-                atomic_write(&target, &bytes)?;
-            }
+                if read_limited(&target, MAX_ASSET)? != bytes { return Err(format!("附件名称冲突，未覆盖原文件：{name}")); }
+            } else { atomic_write(&target, &bytes)?; }
         }
         Ok(())
     }
+    fn copy_assets(&self, notebook: &Notebook, root: &Path, locations: &Locations, require_all: bool) -> Result<()> {
+        self.copy_asset_refs(&notebook_references(notebook)?, root, locations, require_all)
+    }
+    fn write_notebooks_index(&self, notebooks: &[NotebookIndex]) -> Result<()> {
+        let slim = SlimIndex { version: 1, notebooks: notebooks.to_vec(), plugins: vec![], extensions: None };
+        atomic_write(&self.root.join("index.json"), &serde_json::to_vec(&slim).map_err(err)?)
+    }
+    fn write_plugins_file(&self, plugins: &[Plugin]) -> Result<()> { atomic_write(&self.root.join("plugins.json"), &serde_json::to_vec(plugins).map_err(err)?) }
+    fn write_extensions_file(&self, extensions: &Option<ExtensionState>) -> Result<()> {
+        let path = self.root.join("extensions.json");
+        match extensions {
+            Some(ext) => atomic_write(&path, &serde_json::to_vec(ext).map_err(err)?),
+            None => { if path.exists() { fs::remove_file(&path).map_err(err)?; } Ok(()) }
+        }
+    }
+    fn read_index(&self) -> Result<Option<VaultIndex>> {
+        let path = self.root.join("index.json");
+        if !path.exists() { return Ok(None); }
+        let raw: SlimIndex = serde_json::from_slice(&read_limited(&path, MAX_TOTAL as usize)?).map_err(|e| format!("笔记索引无法读取，原文件已保留：{e}"))?;
+        if raw.version != 1 { return Err("不支持的笔记版本".into()); }
+        let p_path = self.root.join("plugins.json");
+        let plugins = if p_path.exists() {
+            serde_json::from_slice(&read_limited(&p_path, MAX_TOTAL as usize)?).map_err(|e| format!("插件列表无法读取，原文件已保留：{e}"))?
+        } else { raw.plugins };
+        let e_path = self.root.join("extensions.json");
+        let extensions = if e_path.exists() {
+            Some(serde_json::from_slice(&read_limited(&e_path, MAX_EXTENSIONS + 1024 * 1024)?).map_err(|e| format!("插件扩展数据无法读取，原文件已保留：{e}"))?)
+        } else { raw.extensions };
+        Ok(Some(VaultIndex { version: 1, notebooks: raw.notebooks, plugins, extensions }))
+    }
+    fn read_document_at(root: &Path, notebook: &str, doc: DocumentIndex) -> Result<Document> {
+        valid_id(&doc.id)?;
+        let path = checked_path(root, Path::new(&document_path(notebook, &doc.id)))?;
+        Ok(Document { markdown: String::from_utf8(read_limited(&path, MAX_DOC)?).map_err(err)?, id: doc.id, title: doc.title, updated_at: doc.updated_at })
+    }
+    fn load_notebook(&self, book: NotebookIndex, locations: &Locations) -> Result<Notebook> {
+        valid_id(&book.id)?;
+        let root = self.notebook_root(&book.id, locations)?;
+        let documents = book.documents.into_iter().map(|d| Self::read_document_at(&root, &book.id, d)).collect::<Result<_>>()?;
+        Ok(Notebook { id: book.id, name: book.name, cover: book.cover, documents })
+    }
+
+    pub fn load_vault_index(&self) -> Result<VaultIndex> {
+        let Some(index) = self.read_index()? else { return Ok(VaultIndex::default()) };
+        validate_plugins(&index.plugins)?;
+        if let Some(ext) = &index.extensions { validate_extensions(ext)?; }
+        if (!index.plugins.is_empty() && !self.root.join("plugins.json").exists())
+            || (index.extensions.is_some() && !self.root.join("extensions.json").exists()) {
+            let _ = self.write_plugins_file(&index.plugins);
+            let _ = self.write_extensions_file(&index.extensions);
+            let _ = self.write_notebooks_index(&index.notebooks);
+        }
+        Ok(index)
+    }
+
+    pub fn read_document(&self, notebook_id: &str, document_id: &str) -> Result<Document> {
+        valid_id(notebook_id)?; valid_id(document_id)?;
+        let entry = self.read_index()?.ok_or("文档不存在")?.notebooks.into_iter()
+            .find(|b| b.id == notebook_id).and_then(|b| b.documents.into_iter().find(|d| d.id == document_id)).ok_or("文档不存在")?;
+        Self::read_document_at(&self.notebook_root(notebook_id, &self.locations()?)?, notebook_id, entry)
+    }
+
+    pub fn save_document(&self, notebook_id: &str, document_id: &str, title: String, markdown: String, updated_at: String) -> Result<()> {
+        valid_id(notebook_id)?; valid_id(document_id)?;
+        if title.len() > 1024 || updated_at.len() > 128 { return Err("文档标题或时间戳过长".into()); }
+        if markdown.len() > MAX_DOC { return Err("单篇文档不能超过 16 MB".into()); }
+        let mut index = self.read_index()?.ok_or("笔记库尚未初始化")?;
+        let doc = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?
+            .documents.iter_mut().find(|d| d.id == document_id).ok_or("文档不存在")?;
+        let locations = self.locations()?;
+        let root = self.notebook_root(notebook_id, &locations)?;
+        if root != self.root {
+            let refs = asset_references(&markdown);
+            if !refs.is_empty() { self.copy_asset_refs(&refs, &root, &locations, false)?; }
+        }
+        atomic_write(&checked_path(&root, Path::new(&document_path(notebook_id, document_id)))?, markdown.as_bytes())?;
+        if doc.title != title || doc.updated_at != updated_at {
+            doc.title = title; doc.updated_at = updated_at;
+            self.write_notebooks_index(&index.notebooks)?;
+        }
+        Ok(())
+    }
+
+    pub fn mutate_vault(&self, op: VaultOp) -> Result<VaultIndex> {
+        let mut index = self.read_index()?.unwrap_or_default();
+        let mut locations = self.locations()?;
+        match op {
+            VaultOp::CreateNotebook { id: nb_id, name, cover } => {
+                valid_id(&nb_id)?; cover_asset(cover.as_deref())?;
+                if name.len() > 1024 || index.notebooks.len() >= 1000 || index.notebooks.iter().any(|b| b.id == nb_id) {
+                    return Err("笔记本标识重复、名称过长或数量超限".into());
+                }
+                index.notebooks.push(NotebookIndex { id: nb_id, name, cover, documents: vec![] });
+                self.write_notebooks_index(&index.notebooks)?;
+            }
+            VaultOp::RenameNotebook { notebook_id, name } => {
+                valid_id(&notebook_id)?;
+                if name.len() > 1024 { return Err("笔记名称过长".into()); }
+                index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?.name = name;
+                self.write_notebooks_index(&index.notebooks)?;
+            }
+            VaultOp::SetCover { notebook_id, cover } => {
+                valid_id(&notebook_id)?;
+                let asset = cover_asset(cover.as_deref())?.map(str::to_owned);
+                let book = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?;
+                if let Some(a) = asset {
+                    let root = self.notebook_root(&notebook_id, &locations)?;
+                    if root != self.root { self.copy_asset_refs(&BTreeSet::from([a]), &root, &locations, false)?; }
+                }
+                book.cover = cover;
+                self.write_notebooks_index(&index.notebooks)?;
+            }
+            VaultOp::DeleteNotebook { notebook_id } => {
+                valid_id(&notebook_id)?;
+                let before = index.notebooks.len();
+                index.notebooks.retain(|b| b.id != notebook_id);
+                if index.notebooks.len() == before { return Err("笔记本不存在".into()); }
+                self.write_notebooks_index(&index.notebooks)?;
+                if locations.notebooks.remove(&notebook_id).is_some() {
+                    atomic_write(&self.root.join("locations.json"), &serde_json::to_vec_pretty(&locations).map_err(err)?)?;
+                }
+                let dir = self.root.join("notebooks").join(&notebook_id);
+                if dir.exists() && !dir.join(".typepro-preserved").exists() { let _ = fs::remove_dir_all(dir); }
+            }
+            VaultOp::CreateDocument { notebook_id, id: doc_id, title, markdown, updated_at } => {
+                valid_id(&notebook_id)?; valid_id(&doc_id)?;
+                if title.len() > 1024 || updated_at.len() > 128 || markdown.len() > MAX_DOC { return Err("文档无效或超过容量限制".into()); }
+                if index.notebooks.iter().map(|b| b.documents.len()).sum::<usize>() >= 5000
+                    || index.notebooks.iter().any(|b| b.id == doc_id || b.documents.iter().any(|d| d.id == doc_id)) {
+                    return Err("文档标识重复或数量超限".into());
+                }
+                let root = self.notebook_root(&notebook_id, &locations)?;
+                let book = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?;
+                atomic_write(&checked_path(&root, Path::new(&document_path(&notebook_id, &doc_id)))?, markdown.as_bytes())?;
+                book.documents.push(DocumentIndex { id: doc_id, title, updated_at });
+                self.write_notebooks_index(&index.notebooks)?;
+            }
+            VaultOp::MoveDocument { from_notebook_id, to_notebook_id, document_id } => {
+                valid_id(&from_notebook_id)?; valid_id(&to_notebook_id)?; valid_id(&document_id)?;
+                if from_notebook_id == to_notebook_id { return Ok(index); }
+                let (from_root, to_root) = (self.notebook_root(&from_notebook_id, &locations)?, self.notebook_root(&to_notebook_id, &locations)?);
+                let doc_meta = index.notebooks.iter().find(|b| b.id == from_notebook_id).ok_or("源笔记本不存在")?
+                    .documents.iter().find(|d| d.id == document_id).ok_or("文档不存在")?.clone();
+                if !index.notebooks.iter().any(|b| b.id == to_notebook_id) { return Err("目标笔记本不存在".into()); }
+                let doc = Self::read_document_at(&from_root, &from_notebook_id, doc_meta.clone())?;
+                let refs = asset_references(&doc.markdown);
+                if !refs.is_empty() { self.copy_asset_refs(&refs, &to_root, &locations, false)?; }
+                atomic_write(&checked_path(&to_root, Path::new(&document_path(&to_notebook_id, &document_id)))?, doc.markdown.as_bytes())?;
+                for b in &mut index.notebooks {
+                    if b.id == from_notebook_id { b.documents.retain(|d| d.id != document_id); }
+                    if b.id == to_notebook_id { b.documents.push(doc_meta.clone()); }
+                }
+                self.write_notebooks_index(&index.notebooks)?;
+                if from_root == self.root && !from_root.join("notebooks").join(&from_notebook_id).join(".typepro-preserved").exists() {
+                    let _ = fs::remove_file(from_root.join(document_path(&from_notebook_id, &document_id)));
+                }
+            }
+            VaultOp::DeleteDocument { notebook_id, document_id } => {
+                valid_id(&notebook_id)?; valid_id(&document_id)?;
+                let book = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?;
+                let before = book.documents.len();
+                book.documents.retain(|d| d.id != document_id);
+                if book.documents.len() == before { return Err("文档不存在".into()); }
+                self.write_notebooks_index(&index.notebooks)?;
+                if !locations.notebooks.contains_key(&notebook_id) && !self.root.join("notebooks").join(&notebook_id).join(".typepro-preserved").exists() {
+                    let _ = fs::remove_file(self.root.join(document_path(&notebook_id, &document_id)));
+                }
+            }
+            VaultOp::SavePlugins { plugins, extensions } => {
+                validate_plugins(&plugins)?;
+                if let Some(ext) = &extensions { validate_extensions(ext)?; }
+                self.write_plugins_file(&plugins)?; self.write_extensions_file(&extensions)?;
+                if !self.root.join("index.json").exists() { self.write_notebooks_index(&index.notebooks)?; }
+                index.plugins = plugins; index.extensions = extensions;
+            }
+            VaultOp::SaveExtensions { extensions } => {
+                if let Some(ext) = &extensions { validate_extensions(ext)?; }
+                self.write_extensions_file(&extensions)?; index.extensions = extensions;
+            }
+            VaultOp::PutExtensionEntry { entry } => self.upsert_extension_entry(&mut index, entry)?,
+            VaultOp::RemoveExtensionEntry { plugin_id, key, updated_at, device_id } =>
+                self.upsert_extension_entry(&mut index, ExtensionEntry { plugin_id, key, value: serde_json::Value::Null, updated_at, device_id, deleted: Some(true) })?,
+        }
+        Ok(index)
+    }
+
+    fn upsert_extension_entry(&self, index: &mut VaultIndex, entry: ExtensionEntry) -> Result<()> {
+        validate_extension_entry(&entry)?;
+        let mut ext = index.extensions.take().unwrap_or_default();
+        if let Some(slot) = ext.entries.iter_mut().find(|e| e.plugin_id == entry.plugin_id && e.key == entry.key) { *slot = entry; }
+        else { if ext.entries.len() >= 20000 { return Err("插件数据超过同步容量限制".into()); } ext.entries.push(entry); }
+        let encoded = serde_json::to_vec(&ext).map_err(err)?;
+        if encoded.len() > MAX_EXTENSIONS { return Err("插件数据超过同步容量限制".into()); }
+        atomic_write(&self.root.join("extensions.json"), &encoded)?;
+        index.extensions = Some(ext);
+        Ok(())
+    }
+
+    pub fn search_documents(&self, query: &str, limit: usize, offset: usize) -> Result<SearchResult> {
+        let (needle, limit) = (query.trim().to_lowercase(), limit.clamp(1, 50));
+        let Some(index) = self.read_index()? else { return Ok(SearchResult { results: vec![], has_more: false }) };
+        let locations = self.locations()?;
+        let make_hit = |b: &NotebookIndex, d: &DocumentIndex, snippet: String, match_in_body: bool| SearchHit {
+            id: d.id.clone(), notebook_id: b.id.clone(), notebook: b.name.clone(), title: d.title.clone(),
+            updated_at: d.updated_at.clone(), snippet, match_in_body,
+        };
+        let mut hits: Vec<(u8, SearchHit)> = Vec::new();
+        for book in &index.notebooks {
+            let book_lower = book.name.to_lowercase();
+            let root = self.notebook_root(&book.id, &locations).unwrap_or_else(|_| self.root.clone());
+            for doc in &book.documents {
+                if needle.is_empty() { hits.push((0, make_hit(book, doc, String::new(), false))); continue; }
+                let (tm, bm) = (doc.title.to_lowercase().contains(&needle), book_lower.contains(&needle));
+                if tm || bm { hits.push((u8::from(!tm), make_hit(book, doc, String::new(), false))); continue; }
+                let Ok(path) = checked_path(&root, Path::new(&document_path(&book.id, &doc.id))) else { continue };
+                let Ok(md) = read_limited(&path, MAX_DOC).and_then(|b| String::from_utf8(b).map_err(err)) else { continue };
+                if let Some(snippet) = make_snippet(&md, &needle) { hits.push((2, make_hit(book, doc, snippet, true))); }
+            }
+        }
+        hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.updated_at.cmp(&a.1.updated_at)));
+        let total = hits.len();
+        Ok(SearchResult { results: hits.into_iter().skip(offset).take(limit).map(|(_, h)| h).collect(), has_more: offset.saturating_add(limit) < total })
+    }
+
+    pub fn read_asset_raw(&self, filename: &str) -> Result<(Vec<u8>, &'static str)> {
+        validate::valid_asset_filename(filename)?;
+        Ok((self.asset_bytes(&format!("../../assets/{filename}"), &self.locations()?)?, validate::mime_for_name(filename)))
+    }
+
+    // --- Custom Notebook Locations ---
+
     pub fn get_notebook_location(&self, notebook_id: &str) -> Result<NotebookLocation> {
         if cfg!(mobile) {
             return Err("手机版不支持自定义笔记目录".into());
         }
-        let workspace = self.load()?;
-        if !workspace.notebooks.iter().any(|n| n.id == notebook_id) {
+        let index = self.read_index()?.ok_or("笔记本不存在")?;
+        if !index.notebooks.iter().any(|n| n.id == notebook_id) {
             return Err("笔记本不存在".into());
         }
         let locations = self.locations()?;
         Ok(NotebookLocation {
-            path: self
-                .notebook_root(notebook_id, &locations)?
-                .to_string_lossy()
-                .into_owned(),
+            path: self.notebook_root(notebook_id, &locations)?.to_string_lossy().into_owned(),
             custom: locations.notebooks.contains_key(notebook_id),
         })
     }
-    pub fn set_notebook_location(
-        &self,
-        notebook_id: &str,
-        path: Option<&str>,
-    ) -> Result<NotebookLocation> {
+    pub fn set_notebook_location(&self, notebook_id: &str, path: Option<&str>) -> Result<NotebookLocation> {
         if cfg!(mobile) {
             return Err("手机版不支持自定义笔记目录".into());
         }
         valid_id(notebook_id)?;
-        let workspace = self.load()?;
-        let notebook = workspace
+        let index = self.read_index()?.ok_or("笔记本不存在")?;
+        let book_index = index
             .notebooks
-            .iter()
+            .into_iter()
             .find(|n| n.id == notebook_id)
             .ok_or("笔记本不存在")?;
         let mut locations = self.locations()?;
+        let notebook = self.load_notebook(book_index, &locations)?;
         let source = self.notebook_root(notebook_id, &locations)?;
         let default = fs::canonicalize(&self.root).map_err(err)?;
         let target = if let Some(path) = path {
-            let expanded = if let Some(relative) = path.strip_prefix("~/") {
-                PathBuf::from(std::env::var_os("HOME").ok_or("无法确定用户目录")?).join(relative)
+            let expanded = if let Some(rel) = path.strip_prefix("~/") {
+                PathBuf::from(std::env::var_os("HOME").ok_or("无法确定用户目录")?).join(rel)
             } else {
                 PathBuf::from(path)
             };
             if !expanded.is_absolute()
-                || expanded
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || expanded.components().any(|c| matches!(c, std::path::Component::ParentDir))
             {
                 return Err("请选择绝对路径，不能包含 ..".into());
             }
-            // The native picker selects existing directories. Typed paths must likewise exist;
-            // never create a potentially mistyped parent tree outside the chosen directory.
-            let target =
-                fs::canonicalize(&expanded).map_err(|e| format!("目录不存在或无法访问：{e}"))?;
+            let target = fs::canonicalize(&expanded).map_err(|e| format!("目录不存在或无法访问：{e}"))?;
             if !target.is_dir() {
                 return Err("请选择文件夹".into());
             }
@@ -809,9 +657,7 @@ impl Storage {
             return Err("自定义目录不能位于应用存储目录内或包含应用存储目录".into());
         }
         for (other, root) in &locations.notebooks {
-            if (other != notebook_id || root != &target)
-                && (target.starts_with(root) || root.starts_with(&target))
-            {
+            if (other != notebook_id || root != &target) && (target.starts_with(root) || root.starts_with(&target)) {
                 return Err("笔记目录不能重叠或互相包含".into());
             }
         }
@@ -830,64 +676,44 @@ impl Storage {
                 return Err("请选择空文件夹，或此笔记以前使用的目录".into());
             }
         }
-        // Stage and validate every byte before touching any live document or the path mapping.
-        let stage = checked_path(
-            &target,
-            &PathBuf::from(format!(".typepro-migrate-{}", id())),
-        )?;
+        let stage = checked_path(&target, &PathBuf::from(format!(".typepro-migrate-{}", id())))?;
         fs::create_dir(&stage).map_err(err)?;
         let result = (|| {
-            self.copy_assets(notebook, &stage, &locations, true)?;
-            for document in &notebook.documents {
-                atomic_write(
-                    &stage.join(document_path(notebook_id, &document.id)),
-                    document.markdown.as_bytes(),
-                )?;
+            let refs = notebook_references(&notebook)?;
+            self.copy_asset_refs(&refs, &stage, &locations, true)?;
+            for doc in &notebook.documents {
+                atomic_write(&stage.join(document_path(notebook_id, &doc.id)), doc.markdown.as_bytes())?;
             }
             let staged_book = stage.join("notebooks").join(notebook_id);
             fs::create_dir_all(&staged_book).map_err(err)?;
             let target_book = checked_path(&target, &Path::new("notebooks").join(notebook_id))?;
-            let assets = checked_path(&target, Path::new("assets"))?;
-            fs::create_dir_all(&assets).map_err(err)?;
-            for reference in notebook_references(notebook)? {
-                let name = asset_name(&reference)?;
-                let destination = checked_path(&target, &Path::new("assets").join(name))?;
+            fs::create_dir_all(checked_path(&target, Path::new("assets"))?).map_err(err)?;
+            for reference in &refs {
+                let name = asset_name(reference)?;
+                let dst = checked_path(&target, &Path::new("assets").join(name))?;
                 let bytes = read_limited(&stage.join("assets").join(name), MAX_ASSET)?;
-                if destination.exists() && read_limited(&destination, MAX_ASSET)? != bytes {
+                if dst.exists() && read_limited(&dst, MAX_ASSET)? != bytes {
                     return Err(format!("附件名称冲突，未覆盖原文件：{name}"));
                 }
-                if !destination.exists() {
-                    atomic_write(&destination, &bytes)?;
+                if !dst.exists() {
+                    atomic_write(&dst, &bytes)?;
                 }
             }
             if target != default {
                 atomic_write(
                     &target.join(".typepro-notebook.json"),
-                    &serde_json::to_vec(&LocationOwner {
-                        version: 1,
-                        notebook: notebook_id.to_string(),
-                    })
-                    .map_err(err)?,
+                    &serde_json::to_vec(&LocationOwner { version: 1, notebook: notebook_id.into() }).map_err(err)?,
                 )?;
             }
             if source == default {
-                // Keep the original default copy even after a later notebook deletion.
                 atomic_write(
-                    &checked_path(
-                        &source,
-                        &Path::new("notebooks")
-                            .join(notebook_id)
-                            .join(".typepro-preserved"),
-                    )?,
+                    &checked_path(&source, &Path::new("notebooks").join(notebook_id).join(".typepro-preserved"))?,
                     b"1",
                 )?;
             }
             fs::create_dir_all(target_book.parent().ok_or("无效的笔记目录")?).map_err(err)?;
             let backup = if target_book.exists() {
-                let history = checked_path(
-                    &target,
-                    &Path::new(".typepro-history").join(notebook_id).join(id()),
-                )?;
+                let history = checked_path(&target, &Path::new(".typepro-history").join(notebook_id).join(id()))?;
                 fs::create_dir_all(history.parent().ok_or("无效的备份目录")?).map_err(err)?;
                 fs::rename(&target_book, &history).map_err(err)?;
                 Some(history)
@@ -895,57 +721,49 @@ impl Storage {
                 None
             };
             if let Err(error) = fs::rename(&staged_book, &target_book) {
-                if let Some(backup) = backup {
-                    let _ = fs::rename(backup, &target_book);
-                }
+                if let Some(backup) = backup { let _ = fs::rename(backup, &target_book); }
                 return Err(err(error));
             }
             #[cfg(unix)]
             File::open(target_book.parent().ok_or("无效的笔记目录")?)
-                .and_then(|directory| directory.sync_all())
+                .and_then(|d| d.sync_all())
                 .map_err(err)?;
             if target == default {
                 locations.notebooks.remove(notebook_id);
             } else {
-                locations
-                    .notebooks
-                    .insert(notebook_id.to_string(), target.clone());
+                locations.notebooks.insert(notebook_id.into(), target.clone());
             }
             let bytes = serde_json::to_vec_pretty(&locations).map_err(err)?;
             let location_path = self.root.join("locations.json");
             if let Err(error) = atomic_write(&location_path, &bytes) {
-                // A directory fsync can fail after the atomic rename already committed.
                 if fs::read(&location_path).ok().as_deref() != Some(bytes.as_slice()) {
                     return Err(error);
                 }
             }
-            Ok(NotebookLocation {
-                path: target.to_string_lossy().into_owned(),
-                custom: target != default,
-            })
+            Ok(NotebookLocation { path: target.to_string_lossy().into_owned(), custom: target != default })
         })();
         let _ = fs::remove_dir_all(stage);
         result
     }
+
+    // --- Whole-Workspace Operations (Sync, Import, Recovery, Backward-Compat) ---
+
     fn apply(&self, workspace: &Workspace) -> Result<()> {
         validate(workspace)?;
         let locations = self.locations()?;
         for notebook in &workspace.notebooks {
             let root = self.notebook_root(&notebook.id, &locations)?;
             self.copy_assets(notebook, &root, &locations, false)?;
-            for document in &notebook.documents {
-                let path =
-                    checked_path(&root, Path::new(&document_path(&notebook.id, &document.id)))?;
-                // Avoid rewriting unchanged files, keeping external editors and file watchers useful.
-                if fs::read(&path).ok().as_deref() != Some(document.markdown.as_bytes()) {
-                    atomic_write(&path, document.markdown.as_bytes())?;
+            for doc in &notebook.documents {
+                let path = checked_path(&root, Path::new(&document_path(&notebook.id, &doc.id)))?;
+                if fs::read(&path).ok().as_deref() != Some(doc.markdown.as_bytes()) {
+                    atomic_write(&path, doc.markdown.as_bytes())?;
                 }
             }
         }
-        atomic_write(
-            &self.root.join("index.json"),
-            &serde_json::to_vec_pretty(&index_of(workspace)).map_err(err)?,
-        )?;
+        self.write_plugins_file(&workspace.plugins)?;
+        self.write_extensions_file(&workspace.extensions)?;
+        self.write_notebooks_index(&index_of(workspace))?;
         Ok(())
     }
     pub fn needs_recovery(&self) -> bool {
@@ -964,37 +782,6 @@ impl Storage {
         }
         Ok(())
     }
-    fn read_index(&self) -> Result<Option<Index>> {
-        let path = self.root.join("index.json");
-        if !path.exists() {
-            return Ok(None);
-        }
-        let index: Index = serde_json::from_slice(&read_limited(&path, MAX_TOTAL as usize)?)
-            .map_err(|e| format!("笔记索引无法读取，原文件已保留：{e}"))?;
-        if index.version != 1 {
-            return Err("不支持的笔记版本".into());
-        }
-        Ok(Some(index))
-    }
-    fn read_document(root: &Path, notebook: &str, document: DocumentIndex) -> Result<Document> {
-        valid_id(&document.id)?;
-        let path = checked_path(root, Path::new(&document_path(notebook, &document.id)))?;
-        Ok(Document {
-            markdown: String::from_utf8(read_limited(&path, MAX_DOC)?).map_err(err)?,
-            id: document.id,
-            title: document.title,
-            updated_at: document.updated_at,
-        })
-    }
-    pub fn preview_document(&self, notebook: &str, document: &str) -> Result<Document> {
-        valid_id(notebook)?;
-        let entry = self.read_index()?.ok_or("文档不存在")?.notebooks.into_iter()
-            .find(|book| book.id == notebook)
-            .and_then(|book| book.documents.into_iter().find(|doc| doc.id == document))
-            .ok_or("文档不存在")?;
-        let root = self.notebook_root(notebook, &self.locations()?)?;
-        Self::read_document(&root, notebook, entry)
-    }
     pub fn load(&self) -> Result<Workspace> {
         self.recover()?;
         self.load_indexed(|_| {})
@@ -1004,59 +791,44 @@ impl Storage {
             return Ok(Workspace::default());
         };
         announce(&index.notebooks);
-        let mut workspace = Workspace {
-            version: 1,
-            notebooks: vec![],
-            plugins: index.plugins,
-            extensions: index.extensions,
-        };
         let locations = self.locations()?;
-        for notebook in index.notebooks {
-            valid_id(&notebook.id)?;
-            let root = self.notebook_root(&notebook.id, &locations)?;
-            let documents = notebook.documents.into_iter()
-                .map(|doc| Self::read_document(&root, &notebook.id, doc))
-                .collect::<Result<_>>()?;
-            workspace.notebooks.push(Notebook {
-                id: notebook.id,
-                name: notebook.name,
-                cover: notebook.cover,
-                documents,
-            });
-        }
+        let notebooks = index
+            .notebooks
+            .into_iter()
+            .map(|b| self.load_notebook(b, &locations))
+            .collect::<Result<Vec<_>>>()?;
+        let workspace = Workspace { version: 1, notebooks, plugins: index.plugins, extensions: index.extensions };
         validate(&workspace)?;
         Ok(workspace)
     }
     pub fn save(&self, workspace: &Workspace) -> Result<()> {
         validate(workspace)?;
         self.recover()?;
-        // Never replace a corrupt or unreadable index with an empty frontend state.
-        if self.root.join("index.json").exists() {
-            self.load()?;
-        }
+        // Verify existing index and any mapped custom directories are readable without reading all .md files.
         let locations = self.locations()?;
+        if let Some(existing) = self.read_index()? {
+            for nb in &existing.notebooks {
+                if locations.notebooks.contains_key(&nb.id) {
+                    self.notebook_root(&nb.id, &locations)?;
+                }
+            }
+        }
         for notebook in &workspace.notebooks {
             let root = self.notebook_root(&notebook.id, &locations)?;
-            // Input errors must not leave a recovery journal that retries invalid data forever.
+            for doc in &notebook.documents {
+                checked_path(&root, Path::new(&document_path(&notebook.id, &doc.id)))?;
+            }
             self.copy_assets(notebook, &root, &locations, false)?;
         }
-        atomic_write(
-            &self.root.join("pending.json"),
-            &serde_json::to_vec(workspace).map_err(err)?,
-        )?;
+        atomic_write(&self.root.join("pending.json"), &serde_json::to_vec(workspace).map_err(err)?)?;
         self.apply(workspace)?;
         fs::remove_file(self.root.join("pending.json")).map_err(err)?;
         self.clean_removed_documents(workspace);
         let mut locations = self.locations()?;
         let old_count = locations.notebooks.len();
-        locations
-            .notebooks
-            .retain(|id, _| workspace.notebooks.iter().any(|n| &n.id == id));
+        locations.notebooks.retain(|id, _| workspace.notebooks.iter().any(|n| &n.id == id));
         if locations.notebooks.len() != old_count {
-            atomic_write(
-                &self.root.join("locations.json"),
-                &serde_json::to_vec_pretty(&locations).map_err(err)?,
-            )?;
+            atomic_write(&self.root.join("locations.json"), &serde_json::to_vec_pretty(&locations).map_err(err)?)?;
         }
         Ok(())
     }
@@ -1066,50 +838,43 @@ impl Storage {
             .iter()
             .flat_map(|n| n.documents.iter().map(|d| document_path(&n.id, &d.id)))
             .collect();
-        let Ok(notebooks) = fs::read_dir(self.root.join("notebooks")) else {
-            return;
-        };
+        let Ok(notebooks) = fs::read_dir(self.root.join("notebooks")) else { return };
         for notebook in notebooks.flatten() {
-            let Some(n) = notebook.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
+            let Some(n) = notebook.file_name().to_str().map(str::to_string) else { continue };
             if valid_id(&n).is_err() || !notebook.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            let Ok(documents) = fs::read_dir(notebook.path()) else {
-                continue;
-            };
             if notebook.path().join(".typepro-preserved").exists() {
                 continue;
             }
-            for document in documents.flatten() {
-                let path = document.path();
-                let Some(d) = path.file_stem().and_then(|d| d.to_str()) else {
-                    continue;
-                };
-                if path.extension().and_then(|e| e.to_str()) == Some("md")
-                    && valid_id(d).is_ok()
-                    && !keep.contains(&document_path(&n, d))
-                {
-                    let _ = fs::remove_file(path);
+            if let Ok(docs) = fs::read_dir(notebook.path()) {
+                for doc in docs.flatten() {
+                    let path = doc.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("md")
+                        && path.file_stem().and_then(|d| d.to_str()).is_some_and(|d| {
+                            valid_id(d).is_ok() && !keep.contains(&document_path(&n, d))
+                        })
+                    {
+                        let _ = fs::remove_file(path);
+                    }
                 }
             }
             let _ = fs::remove_dir(notebook.path());
         }
     }
+    fn write_asset_file(&self, name: &str, bytes: &[u8]) -> Result<String> {
+        if bytes.len() > MAX_ASSET { return Err("单个附件不能超过 32 MB".into()); }
+        let fname = format!("{}.{}", id(), extension(name));
+        atomic_write(&checked_path(&self.root, &Path::new("assets").join(&fname))?, bytes)?;
+        Ok(fname)
+    }
     pub fn save_asset(&self, name: &str, bytes: &[u8]) -> Result<Asset> {
-        if bytes.len() > MAX_ASSET {
-            return Err("单个附件不能超过 32 MB".into());
-        }
-        let name = format!("{}.{}", id(), extension(name));
-        atomic_write(
-            &checked_path(&self.root, &Path::new("assets").join(&name))?,
-            bytes,
-        )?;
-        Ok(Asset {
-            path: format!("../../assets/{name}"),
-            url: data_uri(&name, bytes),
-        })
+        let fname = self.write_asset_file(name, bytes)?;
+        Ok(Asset { path: format!("../../assets/{fname}"), url: data_uri(&fname, bytes) })
+    }
+    pub fn save_asset_protocol(&self, name: &str, bytes: &[u8]) -> Result<Asset> {
+        let fname = self.write_asset_file(name, bytes)?;
+        Ok(Asset { path: format!("../../assets/{fname}"), url: asset_protocol_url(&fname) })
     }
     pub fn resolve_asset(&self, reference: &str) -> Result<String> {
         let name = asset_name(reference)?;
@@ -1125,11 +890,11 @@ impl Storage {
         for notebook in &workspace.notebooks {
             self.notebook_root(&notebook.id, &locations)?;
             references.extend(notebook_references(notebook)?);
-            for document in &notebook.documents {
-                total += document.markdown.len() as u64;
+            for doc in &notebook.documents {
+                total += doc.markdown.len() as u64;
                 files.push(SyncFile {
-                    path: document_path(&notebook.id, &document.id),
-                    bytes: document.markdown.as_bytes().to_vec(),
+                    path: document_path(&notebook.id, &doc.id),
+                    bytes: doc.markdown.as_bytes().to_vec(),
                 });
             }
         }
@@ -1143,10 +908,7 @@ impl Storage {
             if total > MAX_TOTAL {
                 return Err("同步内容超过 256 MB".into());
             }
-            files.push(SyncFile {
-                path: format!("assets/{name}"),
-                bytes,
-            });
+            files.push(SyncFile { path: format!("assets/{name}"), bytes });
         }
         Ok(files)
     }
@@ -1162,16 +924,10 @@ impl Storage {
         let mut seen = BTreeSet::new();
         let mut total = 0u64;
         let mut pending = vec![];
-        // Validate the complete batch, including every external copy, before writing anything.
         for file in files {
-            let name = file
-                .path
-                .strip_prefix("assets/")
-                .ok_or("无效的同步附件路径")?;
+            let name = file.path.strip_prefix("assets/").ok_or("无效的同步附件路径")?;
             asset_name(&format!("../../assets/{name}"))?;
-            total = total
-                .checked_add(file.bytes.len() as u64)
-                .ok_or("同步附件容量溢出")?;
+            total = total.checked_add(file.bytes.len() as u64).ok_or("同步附件容量溢出")?;
             if !seen.insert(&file.path) || file.bytes.len() > MAX_ASSET || total > MAX_TOTAL {
                 return Err("同步附件重复或超过容量限制".into());
             }
@@ -1190,20 +946,13 @@ impl Storage {
             let parent = target.parent().ok_or("无效的同步附件目录")?;
             let temporary = parent.join(format!(".typepro-sync-{}.tmp", id()));
             atomic_write(&temporary, bytes)?;
-            // Publication is atomic and create-only: even a file appearing after
-            // preflight is never replaced. Retry will validate that newly existing file.
             let published = publish_new_file(&temporary, &target).map_err(|error| {
-                format!(
-                    "无法写入同步附件 {}：{error}",
-                    target.file_name().unwrap_or_default().to_string_lossy()
-                )
+                format!("无法写入同步附件 {}：{error}", target.file_name().unwrap_or_default().to_string_lossy())
             });
             let _ = fs::remove_file(&temporary);
             published?;
             #[cfg(unix)]
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(err)?;
+            File::open(parent).and_then(|d| d.sync_all()).map_err(err)?;
         }
         Ok(())
     }
@@ -1211,24 +960,30 @@ impl Storage {
         if document_id.is_some() && notebook_id.is_none() {
             return Err("请先选择笔记本".into());
         }
-        let mut workspace = self.load()?;
-        if let Some(notebook_id) = notebook_id {
-            valid_id(notebook_id)?;
-            workspace.notebooks.retain(|n| n.id == notebook_id);
-            if workspace.notebooks.is_empty() {
-                return Err("笔记本不存在".into());
+        self.recover()?;
+        let Some(index) = self.read_index()? else {
+            if notebook_id.is_some() { return Err("笔记本不存在".into()); }
+            return Ok(Workspace::default());
+        };
+        let locations = self.locations()?;
+        let selected_books: Vec<NotebookIndex> = match notebook_id {
+            Some(nb_id) => {
+                valid_id(nb_id)?;
+                let mut book = index.notebooks.into_iter().find(|n| n.id == nb_id).ok_or("笔记本不存在")?;
+                if let Some(doc_id) = document_id {
+                    valid_id(doc_id)?;
+                    book.documents.retain(|d| d.id == doc_id);
+                    if book.documents.is_empty() { return Err("文档不存在".into()); }
+                }
+                vec![book]
             }
-        }
-        if let Some(document_id) = document_id {
-            valid_id(document_id)?;
-            workspace.notebooks[0]
-                .documents
-                .retain(|d| d.id == document_id);
-            if workspace.notebooks[0].documents.is_empty() {
-                return Err("文档不存在".into());
-            }
-        }
-        Ok(workspace)
+            None => index.notebooks,
+        };
+        let notebooks = selected_books
+            .into_iter()
+            .map(|b| self.load_notebook(b, &locations))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Workspace { version: 1, notebooks, plugins: vec![], extensions: None })
     }
     pub fn export_markdown(&self, notebook_id: &str, document_id: &str) -> Result<TransferFile> {
         let workspace = self.selection(Some(notebook_id), Some(document_id))?;
@@ -1238,47 +993,35 @@ impl Storage {
             bytes: document.markdown.as_bytes().to_vec(),
         })
     }
-    pub fn export(
-        &self,
-        notebook_id: Option<&str>,
-        document_id: Option<&str>,
-    ) -> Result<TransferFile> {
+    pub fn export(&self, notebook_id: Option<&str>, document_id: Option<&str>) -> Result<TransferFile> {
         let workspace = self.selection(notebook_id, document_id)?;
-        let index = index_of(&workspace);
-        let manifest = Manifest {
-            format: "local-notebook".into(),
-            version: 1,
-            notebooks: index.notebooks,
-        };
+        let manifest = Manifest { format: "local-notebook".into(), version: 1, notebooks: index_of(&workspace) };
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zip.start_file("manifest.json", options).map_err(err)?;
-        zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(err)?)
-            .map_err(err)?;
+        zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(err)?).map_err(err)?;
         let mut references = BTreeSet::new();
         let mut total = 0usize;
         for notebook in &workspace.notebooks {
             if let Some(reference) = cover_asset(notebook.cover.as_deref())? {
                 references.insert(reference.to_string());
             }
-            for document in &notebook.documents {
-                total += document.markdown.len();
-                zip.start_file(document_path(&notebook.id, &document.id), options)
-                    .map_err(err)?;
-                zip.write_all(document.markdown.as_bytes()).map_err(err)?;
-                references.extend(asset_references(&document.markdown));
+            for doc in &notebook.documents {
+                total += doc.markdown.len();
+                zip.start_file(document_path(&notebook.id, &doc.id), options).map_err(err)?;
+                zip.write_all(doc.markdown.as_bytes()).map_err(err)?;
+                references.extend(asset_references(&doc.markdown));
             }
         }
+        let locations = self.locations()?;
         for reference in references {
             let name = asset_name(&reference)?;
-            let bytes = self.asset_bytes(&reference, &self.locations()?)?;
+            let bytes = self.asset_bytes(&reference, &locations)?;
             total += bytes.len();
             if total as u64 > MAX_TOTAL {
                 return Err("导出内容超过 256 MB，请分笔记本导出".into());
             }
-            zip.start_file(format!("assets/{name}"), options)
-                .map_err(err)?;
+            zip.start_file(format!("assets/{name}"), options).map_err(err)?;
             zip.write_all(&bytes).map_err(err)?;
         }
         let bytes = zip.finish().map_err(err)?.into_inner();
@@ -1292,17 +1035,13 @@ impl Storage {
         } else {
             "全部笔记"
         };
-        Ok(TransferFile {
-            name: format!("{}.zip", filename(title)),
-            bytes,
-        })
+        Ok(TransferFile { name: format!("{}.zip", filename(title)), bytes })
     }
     pub fn import(&self, name: &str, bytes: &[u8], notebook_id: Option<&str>) -> Result<Workspace> {
         if bytes.len() > MAX_TRANSFER {
             return Err("导入文件不能超过 128 MB".into());
         }
         let mut workspace = self.load()?;
-        // Some Android document providers return an opaque URI or no display name.
         let format = if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
             "zip".to_string()
         } else {
@@ -1322,11 +1061,7 @@ impl Storage {
                     .to_string();
                 let target = if let Some(notebook_id) = notebook_id {
                     valid_id(notebook_id)?;
-                    workspace
-                        .notebooks
-                        .iter_mut()
-                        .find(|n| n.id == notebook_id)
-                        .ok_or("目标笔记本不存在")?
+                    workspace.notebooks.iter_mut().find(|n| n.id == notebook_id).ok_or("目标笔记本不存在")?
                 } else {
                     workspace.notebooks.push(Notebook {
                         id: id(),
@@ -1350,8 +1085,7 @@ impl Storage {
         Ok(workspace)
     }
     fn import_zip(&self, bytes: &[u8], workspace: &mut Workspace) -> Result<()> {
-        let mut zip =
-            ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("无法读取 ZIP：{e}"))?;
+        let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("无法读取 ZIP：{e}"))?;
         if zip.len() > MAX_FILES {
             return Err("ZIP 文件数量过多".into());
         }
@@ -1364,26 +1098,17 @@ impl Storage {
                 || name.starts_with('/')
                 || name.contains('\\')
                 || name.split('/').any(|p| p == ".." || p == ".")
-                || entry
-                    .unix_mode()
-                    .map(|m| m & 0o170000 == 0o120000)
-                    .unwrap_or(false)
+                || entry.unix_mode().map(|m| m & 0o170000 == 0o120000).unwrap_or(false)
             {
                 return Err("ZIP 包含不安全路径".into());
             }
-            if entry.is_dir() {
-                continue;
-            }
+            if entry.is_dir() { continue; }
             total = total.checked_add(entry.size()).ok_or("ZIP 容量溢出")?;
             if entry.size() > MAX_ASSET as u64 || total > MAX_TOTAL {
                 return Err("ZIP 解压内容超过容量限制".into());
             }
             let mut data = vec![];
-            entry
-                .by_ref()
-                .take(MAX_ASSET as u64 + 1)
-                .read_to_end(&mut data)
-                .map_err(err)?;
+            entry.by_ref().take(MAX_ASSET as u64 + 1).read_to_end(&mut data).map_err(err)?;
             if data.len() as u64 != entry.size() {
                 return Err("ZIP 文件大小与目录声明不一致".into());
             }
@@ -1392,9 +1117,7 @@ impl Storage {
             }
         }
         let manifest: Manifest = serde_json::from_slice(
-            files
-                .get("manifest.json")
-                .ok_or("不是笔记导出的 ZIP（缺少 manifest.json）")?,
+            files.get("manifest.json").ok_or("不是笔记导出的 ZIP（缺少 manifest.json）")?,
         )
         .map_err(err)?;
         if manifest.format != "local-notebook" || manifest.version != 1 {
@@ -1408,53 +1131,34 @@ impl Storage {
                 references.insert(reference.to_string());
             }
             let mut documents = vec![];
-            for document in notebook.documents {
-                valid_id(&document.id)?;
+            for doc in notebook.documents {
+                valid_id(&doc.id)?;
                 let markdown = String::from_utf8(
-                    files
-                        .get(&document_path(&notebook.id, &document.id))
-                        .ok_or("ZIP 缺少文档")?
-                        .clone(),
+                    files.get(&document_path(&notebook.id, &doc.id)).ok_or("ZIP 缺少文档")?.clone(),
                 )
                 .map_err(err)?;
                 references.extend(asset_references(&markdown));
-                documents.push(Document {
-                    id: document.id,
-                    title: document.title,
-                    markdown,
-                    updated_at: document.updated_at,
-                });
+                documents.push(Document { id: doc.id, title: doc.title, markdown, updated_at: doc.updated_at });
             }
-            imported.notebooks.push(Notebook {
-                id: notebook.id,
-                name: notebook.name,
-                cover: notebook.cover,
-                documents,
-            });
+            imported.notebooks.push(Notebook { id: notebook.id, name: notebook.name, cover: notebook.cover, documents });
         }
         validate(&imported)?;
         let mut replacements = BTreeMap::new();
         for reference in references {
             let name = asset_name(&reference)?;
-            let data = files
-                .get(&format!("assets/{name}"))
-                .ok_or("ZIP 缺少引用的附件")?;
+            let data = files.get(&format!("assets/{name}")).ok_or("ZIP 缺少引用的附件")?;
             let asset = self.save_asset(name, data)?;
             replacements.insert(reference, asset.path);
         }
         for mut notebook in imported.notebooks {
             notebook.id = id();
-            if let Some(replacement) = notebook
-                .cover
-                .as_ref()
-                .and_then(|cover| replacements.get(cover))
-            {
+            if let Some(replacement) = notebook.cover.as_ref().and_then(|c| replacements.get(c)) {
                 notebook.cover = Some(replacement.clone());
             }
-            for document in &mut notebook.documents {
-                document.id = id();
+            for doc in &mut notebook.documents {
+                doc.id = id();
                 for (old, new) in &replacements {
-                    document.markdown = document.markdown.replace(old, new);
+                    doc.markdown = doc.markdown.replace(old, new);
                 }
             }
             workspace.notebooks.push(notebook);
@@ -1548,11 +1252,11 @@ mod tests {
             let metadata = serde_json::to_value(books).unwrap();
             assert_eq!(metadata[0]["documents"][0]["id"], first.id);
             assert!(metadata[0]["documents"][0].get("markdown").is_none());
-            assert_eq!(storage.preview_document(&book.id, &first.id).unwrap(), *first);
+            assert_eq!(storage.read_document(&book.id, &first.id).unwrap(), *first);
             announced = true;
         });
         assert!(announced && result.is_err());
-        assert!(storage.preview_document(&book.id, &id()).is_err());
+        assert!(storage.read_document(&book.id, &id()).is_err());
     }
 
     #[test]
@@ -1953,7 +1657,7 @@ mod tests {
             let manifest = Manifest {
                 format: "local-notebook".into(),
                 version: 1,
-                notebooks: index_of(&invalid).notebooks,
+                notebooks: index_of(&invalid),
             };
             let mut zip = ZipWriter::new(Cursor::new(vec![]));
             zip.start_file("manifest.json", SimpleFileOptions::default())
@@ -2202,7 +1906,7 @@ mod tests {
         assert!(s.load().is_err());
         assert!(s.save(&Workspace::default()).is_err());
         assert!(!s.root.join("pending.json").exists());
-        let index: Index =
+        let index: SlimIndex =
             serde_json::from_slice(&fs::read(s.root.join("index.json")).unwrap()).unwrap();
         assert_eq!(index.notebooks.len(), 1);
     }
@@ -2404,5 +2108,100 @@ mod tests {
             .unwrap_err()
             .contains("手机版"));
         assert!(!s.root.join("locations.json").exists());
+    }
+
+    #[test]
+    fn o1_vault_index_read_save_mutate_search_and_legacy_migration() {
+        let (_dir, storage) = store();
+        let nb_id = id();
+        let doc_id = id();
+        // Create notebook & doc via O(1) mutate_vault
+        let idx = storage.mutate_vault(VaultOp::CreateNotebook {
+            id: nb_id.clone(), name: "架构笔记".into(), cover: Some("preset:1".into())
+        }).unwrap();
+        assert_eq!(idx.notebooks.len(), 1);
+        let idx = storage.mutate_vault(VaultOp::CreateDocument {
+            notebook_id: nb_id.clone(), id: doc_id.clone(), title: "第一篇".into(),
+            markdown: "# 第一篇\n\n包含关键词 ProseMirror 速度飞快".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+        }).unwrap();
+        assert_eq!(idx.notebooks[0].documents.len(), 1);
+        // O(1) read & save single document
+        let doc = storage.read_document(&nb_id, &doc_id).unwrap();
+        assert!(doc.markdown.contains("ProseMirror"));
+        storage.save_document(
+            &nb_id, &doc_id, "改名后".into(),
+            "# 改名后\n\n更新后的正文 TypeProFast".into(),
+            "2026-12-09T01:00:00Z".into(),
+        ).unwrap();
+        let reloaded = storage.read_document(&nb_id, &doc_id).unwrap();
+        assert_eq!(reloaded.title, "改名后");
+        assert!(reloaded.markdown.contains("TypeProFast"));
+        // Rust streaming search
+        let res = storage.search_documents("typeprofast", 10, 0).unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert!(res.results[0].match_in_body);
+        assert!(res.results[0].snippet.contains("TypeProFast"));
+        // Asset protocol raw read
+        let asset = storage.save_asset_protocol("pic.png", b"PNGDATA").unwrap();
+        let fname = asset.path.strip_prefix("../../assets/").unwrap();
+        let (bytes, mime) = storage.read_asset_raw(fname).unwrap();
+        assert_eq!(bytes, b"PNGDATA");
+        assert_eq!(mime, "image/png");
+    }
+
+    #[test]
+    fn o1_save_document_scales_independently_of_vault_size() {
+        let (_dir, storage) = store();
+        let mut ws = Workspace::default();
+        let filler = "TypePro 架构重构性能测试正文段落，用于验证千文档笔记库下的 I/O 复杂度与延迟。\n\n".repeat(20);
+        for i in 0..20 {
+            let nb = id();
+            let mut docs = Vec::new();
+            for j in 0..50 {
+                docs.push(Document {
+                    id: id(), title: format!("Notebook {i} Doc {j}"),
+                    markdown: format!("# Notebook {i} Doc {j}\n\n{filler}{}", if i == 19 && j == 49 { "UNIQUE_BENCH_NEEDLE" } else { "" }),
+                    updated_at: "2026-12-09T00:00:00Z".into(),
+                });
+            }
+            ws.notebooks.push(Notebook { id: nb, name: format!("Book {i}"), cover: None, documents: docs });
+        }
+        let t_legacy_save = std::time::Instant::now();
+        storage.save(&ws).unwrap();
+        let legacy_save_ms = t_legacy_save.elapsed().as_secs_f64() * 1000.0;
+
+        let t_legacy_load = std::time::Instant::now();
+        let _ = storage.load().unwrap();
+        let legacy_load_ms = t_legacy_load.elapsed().as_secs_f64() * 1000.0;
+
+        let t_idx = std::time::Instant::now();
+        let idx = storage.load_vault_index().unwrap();
+        let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(idx.notebooks.len(), 20);
+
+        let nb_id = ws.notebooks[0].id.clone();
+        let doc_id = ws.notebooks[0].documents[0].id.clone();
+
+        let t_read = std::time::Instant::now();
+        let _ = storage.read_document(&nb_id, &doc_id).unwrap();
+        let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+
+        let t_save = std::time::Instant::now();
+        storage.save_document(&nb_id, &doc_id, "Updated".into(), "# Updated\n\nFast!".into(), "2026-12-09T02:00:00Z".into()).unwrap();
+        let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+
+        let t_search = std::time::Instant::now();
+        let found = storage.search_documents("unique_bench_needle", 20, 0).unwrap();
+        let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(found.results.len(), 1);
+
+        eprintln!(
+            "[bench 1000-docs] legacy_load={legacy_load_ms:.2}ms vs o1_index={idx_ms:.2}ms ({:.1}x) | legacy_save={legacy_save_ms:.2}ms vs o1_save={save_ms:.2}ms ({:.1}x) | read_doc={read_ms:.2}ms | search={search_ms:.2}ms",
+            legacy_load_ms / idx_ms.max(0.01),
+            legacy_save_ms / save_ms.max(0.01),
+        );
+        assert_eq!(storage.read_document(&nb_id, &doc_id).unwrap().markdown, "# Updated\n\nFast!");
+        assert!(save_ms < 200.0, "O(1) save took too long: {save_ms:.2}ms");
     }
 }

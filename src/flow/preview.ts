@@ -15,7 +15,7 @@ function mermaidRuntime(): Promise<MermaidEngine> {
       const existing = (window as unknown as { mermaid?: MermaidEngine }).mermaid;
       if (existing?.render) { resolve(existing); return; }
       const script = document.createElement('script');
-      script.src = '/vendor/vditor/dist/js/mermaid/mermaid.min.js';
+      script.src = '/vendor/mermaid/mermaid.min.js';
       script.async = true;
       script.onload = () => {
         const engine = (window as unknown as { mermaid?: MermaidEngine }).mermaid;

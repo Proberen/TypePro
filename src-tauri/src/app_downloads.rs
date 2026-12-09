@@ -2,13 +2,7 @@
 use crate::app_updates::{self, DownloadAsset, Updater};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{fs::{self, File, OpenOptions}, io::{Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard}, time::Duration};
 use tauri::AppHandle;
 use tokio::task::AbortHandle;
 
@@ -16,92 +10,43 @@ type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadState {
-    version: Option<String>,
-    status: &'static str,
-    downloaded: u64,
-    total: u64,
-    error: Option<String>,
-    revision: u64,
-}
-
+pub struct DownloadState { version: Option<String>, status: &'static str, downloaded: u64, total: u64, error: Option<String>, revision: u64 }
 impl DownloadState {
-    fn idle() -> Self {
-        Self { version: None, status: "idle", downloaded: 0, total: 0, error: None, revision: 0 }
-    }
+    fn idle() -> Self { Self { version: None, status: "idle", downloaded: 0, total: 0, error: None, revision: 0 } }
     fn changed(&mut self) { self.revision += 1; }
 }
-
-struct Active {
-    id: u64,
-    abort: AbortHandle,
-}
-
+struct Active { id: u64, abort: AbortHandle }
 #[derive(Clone)]
-struct Ready {
-    path: PathBuf,
-    asset: DownloadAsset,
-}
-
-struct Inner {
-    state: DownloadState,
-    active: Option<Active>,
-    ready: Option<Ready>,
-    opening: bool,
-}
-
-pub struct Downloads {
-    root: PathBuf,
-    updater: Updater,
-    inner: Mutex<Inner>,
-}
+struct Ready { path: PathBuf, asset: DownloadAsset }
+struct Inner { state: DownloadState, active: Option<Active>, ready: Option<Ready>, opening: bool }
+pub struct Downloads { root: PathBuf, updater: Updater, inner: Mutex<Inner> }
 
 impl Downloads {
     pub fn new(root: PathBuf) -> Result<Self> {
-        Ok(Self { root, updater: Updater::new()?, inner: Mutex::new(Inner {
-            state: DownloadState::idle(), active: None, ready: None, opening: false,
-        }) })
+        Ok(Self { root, updater: Updater::new()?, inner: Mutex::new(Inner { state: DownloadState::idle(), active: None, ready: None, opening: false }) })
     }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
-        self.inner.lock().map_err(|_| "更新下载暂时不可用，请重启应用".into())
-    }
-
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>> { self.inner.lock().map_err(|_| "更新下载暂时不可用，请重启应用".into()) }
     pub fn status(&self) -> Result<DownloadState> { Ok(self.lock()?.state.clone()) }
 
     pub fn start(self: &Arc<Self>, version: String) -> Result<DownloadState> {
         app_updates::valid_upgrade_version(&version)?;
         let mut inner = self.lock()?;
         if inner.opening { return Err("正在打开安装包，请稍后重试".into()); }
-        if inner.active.is_some() {
-            return Err("已有更新正在下载或取消，请稍后重试".into());
-        }
-        if inner.state.status == "ready" && inner.state.version.as_deref() == Some(version.as_str()) {
-            return Ok(inner.state.clone());
-        }
+        if inner.active.is_some() { return Err("已有更新正在下载或取消，请稍后重试".into()); }
+        if inner.state.status == "ready" && inner.state.version.as_deref() == Some(version.as_str()) { return Ok(inner.state.clone()); }
         let previous = inner.ready.take();
         inner.state.version = Some(version.clone());
-        inner.state.status = "downloading";
-        inner.state.downloaded = 0;
-        inner.state.total = 0;
-        inner.state.error = None;
+        inner.state.status = "downloading"; inner.state.downloaded = 0; inner.state.total = 0; inner.state.error = None;
         inner.state.changed();
-        let id = inner.state.revision;
-        let worker = Arc::clone(self);
-        // Holding the short state lock until the abort handle is registered closes the start/cancel gap.
+        let (id, worker) = (inner.state.revision, Arc::clone(self));
         let task = tauri::async_runtime::spawn(async move {
-            // One deadline covers release metadata, checksum fallback, redirects and file transfer.
             tokio::time::timeout(Duration::from_secs(15 * 60), worker.transfer(id, version, previous))
                 .await.map_err(|_| "安装包下载超时，请重试".to_string())?
         });
         inner.active = Some(Active { id, abort: task.inner().abort_handle() });
-        let state = inner.state.clone();
-        drop(inner);
+        let state = inner.state.clone(); drop(inner);
         let owner = Arc::clone(self);
-        tauri::async_runtime::spawn(async move {
-            let result = task.await.unwrap_or_else(|_| Err("下载任务已中止，请重试".into()));
-            owner.finish(id, result);
-        });
+        tauri::async_runtime::spawn(async move { owner.finish(id, task.await.unwrap_or_else(|_| Err("下载任务已中止，请重试".into()))); });
         Ok(state)
     }
 
@@ -109,33 +54,22 @@ impl Downloads {
         let mut inner = self.lock()?;
         if let Some(active) = &inner.active {
             active.abort.abort();
-            if inner.state.status != "cancelling" {
-                inner.state.status = "cancelling";
-                inner.state.changed();
-            }
+            if inner.state.status != "cancelling" { inner.state.status = "cancelling"; inner.state.changed(); }
         }
         Ok(inner.state.clone())
     }
 
     fn progress(&self, id: u64, status: &'static str, downloaded: u64, total: u64) -> Result<()> {
         let mut inner = self.lock()?;
-        if !inner.active.as_ref().is_some_and(|active| active.id == id)
-            || inner.state.status == "cancelling" {
-            return Err("更新下载已取消".into());
-        }
-        inner.state.status = status;
-        inner.state.downloaded = downloaded;
-        inner.state.total = total;
-        inner.state.changed();
+        if !inner.active.as_ref().is_some_and(|a| a.id == id) || inner.state.status == "cancelling" { return Err("更新下载已取消".into()); }
+        inner.state.status = status; inner.state.downloaded = downloaded; inner.state.total = total; inner.state.changed();
         Ok(())
     }
 
     async fn transfer(&self, id: u64, version: String, previous: Option<Ready>) -> Result<Ready> {
         prepare_root(&self.root)?;
-        if let Some(previous) = previous { remove_cached(&previous.path)?; }
-        // Abort drops this metadata request or the pending response body immediately.
-        let asset = self.updater.resolve_download(&version).await?;
-        self.transfer_asset(id, asset).await
+        if let Some(prev) = previous { remove_cached(&prev.path)?; }
+        self.transfer_asset(id, self.updater.resolve_download(&version).await?).await
     }
 
     async fn transfer_asset(&self, id: u64, asset: DownloadAsset) -> Result<Ready> {
@@ -143,186 +77,114 @@ impl Downloads {
         let ready = Ready { path: self.root.join(&asset.filename), asset };
         if ready.path.exists() {
             self.progress(id, "verifying", 0, ready.asset.size)?;
-            if verify(&ready).is_ok() {
-                self.progress(id, "verifying", ready.asset.size, ready.asset.size)?;
-                return Ok(ready);
-            }
+            if verify(&ready).is_ok() { self.progress(id, "verifying", ready.asset.size, ready.asset.size)?; return Ok(ready); }
             remove_cached(&ready.path)?;
         }
         let part_path = self.root.join(format!("{}.part", ready.asset.filename));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
-        let file = options.open(&part_path).map_err(|_| "无法创建安装包，请检查可用存储空间")?;
-        let mut pending = PendingFile { path: part_path, file: Some(file) };
+        let mut options = OpenOptions::new(); options.write(true).create_new(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        let mut pending = PendingFile { path: part_path.clone(), file: Some(options.open(&part_path).map_err(|_| "无法创建安装包，请检查可用存储空间")?) };
         let mut response = self.updater.open_download(&ready.asset).await?;
-        if response.content_length().is_some_and(|size| size != ready.asset.size) {
-            return Err("安装包大小与发布信息不一致，请重试".into());
-        }
-        let mut count = 0_u64;
-        let mut hash = Sha256::new();
+        if response.content_length().is_some_and(|size| size != ready.asset.size) { return Err("安装包大小与发布信息不一致，请重试".into()); }
+        let (mut count, mut hash) = (0_u64, Sha256::new());
         while let Some(chunk) = response.chunk().await.map_err(app_updates::download_error)? {
-            if chunk.len() as u64 > ready.asset.size - count {
-                return Err("安装包超过发布的大小，已停止下载".into());
-            }
-            pending.file.as_mut().ok_or("安装包文件已关闭")?.write_all(&chunk)
-                .map_err(|_| "安装包保存失败，请检查可用存储空间")?;
-            hash.update(&chunk);
-            count += chunk.len() as u64;
+            if chunk.len() as u64 > ready.asset.size - count { return Err("安装包超过发布的大小，已停止下载".into()); }
+            pending.file.as_mut().ok_or("安装包文件已关闭")?.write_all(&chunk).map_err(|_| "安装包保存失败，请检查可用存储空间")?;
+            hash.update(&chunk); count += chunk.len() as u64;
             self.progress(id, "downloading", count, ready.asset.size)?;
         }
         self.progress(id, "verifying", count, ready.asset.size)?;
-        if count != ready.asset.size || format!("{:x}", hash.finalize()) != ready.asset.sha256 {
-            return Err("安装包完整性校验失败，请重新下载".into());
-        }
-        pending.file.as_mut().ok_or("安装包文件已关闭")?.sync_all()
-            .map_err(|_| "无法完成安装包保存，请检查存储空间")?;
+        if count != ready.asset.size || format!("{:x}", hash.finalize()) != ready.asset.sha256 { return Err("安装包完整性校验失败，请重新下载".into()); }
+        pending.file.as_mut().ok_or("安装包文件已关闭")?.sync_all().map_err(|_| "无法完成安装包保存，请检查存储空间")?;
         pending.file.take();
         fs::rename(&pending.path, &ready.path).map_err(|_| "无法保存已校验的安装包")?;
         Ok(ready)
     }
 
     fn finish(&self, id: u64, result: Result<Ready>) {
-        // The worker has terminated and its open descriptor has dropped. Keep its active slot
-        // while checking cleanup errors, so the next job cannot start using the same .part file.
         let cleanup = cleanup_parts(&self.root);
-        let Ok(mut inner) = self.lock() else { return; };
-        if !inner.active.as_ref().is_some_and(|active| active.id == id) { return; }
+        let Ok(mut inner) = self.lock() else { return };
+        if !inner.active.as_ref().is_some_and(|a| a.id == id) { return; }
         if inner.state.status != "cancelling" {
             inner.active = None;
-            match result.and_then(|ready| cleanup.map(|()| ready)) {
-                Ok(ready) => {
-                    inner.state.status = "ready";
-                    inner.state.downloaded = ready.asset.size;
-                    inner.state.total = ready.asset.size;
-                    inner.state.error = None;
-                    inner.ready = Some(ready);
-                }
-                Err(error) => { inner.state.status = "error"; inner.state.error = Some(error); }
+            match result.and_then(|r| cleanup.map(|()| r)) {
+                Ok(r) => { inner.state.status = "ready"; inner.state.downloaded = r.asset.size; inner.state.total = r.asset.size; inner.state.error = None; inner.ready = Some(r); }
+                Err(e) => { inner.state.status = "error"; inner.state.error = Some(e); }
             }
-            inner.state.changed();
-            return;
+            inner.state.changed(); return;
         }
         drop(inner);
-        // An abort can arrive after the final atomic rename; remove the completed file too.
-        let cleanup = cleanup.and_then(|()| match &result {
-            Ok(ready) => remove_cached(&ready.path), Err(_) => Ok(()),
-        });
-        let Ok(mut inner) = self.lock() else { return; };
-        if !inner.active.as_ref().is_some_and(|active| active.id == id) { return; }
+        let cleanup = cleanup.and_then(|()| result.as_ref().map_or(Ok(()), |r| remove_cached(&r.path)));
+        let Ok(mut inner) = self.lock() else { return };
+        if !inner.active.as_ref().is_some_and(|a| a.id == id) { return; }
         inner.active = None;
         inner.state.status = if cleanup.is_ok() { "cancelled" } else { "error" };
-        inner.state.error = cleanup.err();
-        inner.state.downloaded = 0;
-        inner.state.changed();
+        inner.state.error = cleanup.err(); inner.state.downloaded = 0; inner.state.changed();
     }
 
     pub async fn open(self: &Arc<Self>, app: &AppHandle) -> Result<()> {
         let ready = {
             let mut inner = self.lock()?;
-            if inner.active.is_some() || inner.opening || inner.state.status != "ready" {
-                return Err("请先完成安装包下载和校验".into());
-            }
+            if inner.active.is_some() || inner.opening || inner.state.status != "ready" { return Err("请先完成安装包下载和校验".into()); }
             let ready = inner.ready.clone().ok_or("没有可用的安装包，请重新下载")?;
-            inner.opening = true;
-            inner.state.error = None;
-            inner.state.changed();
+            inner.opening = true; inner.state.error = None; inner.state.changed();
             ready
         };
-        let _opening = Opening(Arc::clone(self));
-        let check = ready.clone();
-        let verified = tauri::async_runtime::spawn_blocking(move || verify(&check)).await
-            .map_err(|_| "安装包校验任务未完成，请重试".to_string())?;
+        let (_opening, check) = (Opening(Arc::clone(self)), ready.clone());
+        let verified = tauri::async_runtime::spawn_blocking(move || verify(&check)).await.map_err(|_| "安装包校验任务未完成，请重试".to_string())?;
         if let Err(error) = verified {
-            {
-                let mut inner = self.lock()?;
-                inner.ready = None;
-                inner.state.status = "error";
-                inner.state.error = Some(error.clone());
-                inner.state.changed();
-            }
-            if let Err(cleanup) = remove_cached(&ready.path) {
-                return Err(format!("{error}；{cleanup}"));
-            }
+            { let mut inner = self.lock()?; inner.ready = None; inner.state.status = "error"; inner.state.error = Some(error.clone()); inner.state.changed(); }
+            if let Err(cleanup) = remove_cached(&ready.path) { return Err(format!("{error}；{cleanup}")); }
             return Err(error);
         }
-        // The opening slot prevents a new transfer from deleting/replacing the checked file.
         crate::app_installer::open(app, &ready.path).await
     }
 }
 
 struct Opening(Arc<Downloads>);
-impl Drop for Opening {
-    fn drop(&mut self) {
-        if let Ok(mut inner) = self.0.lock() { inner.opening = false; }
-    }
-}
-
-// Aborting at a network await drops the open descriptor and then the unfinished file.
+impl Drop for Opening { fn drop(&mut self) { if let Ok(mut inner) = self.0.lock() { inner.opening = false; } } }
 struct PendingFile { path: PathBuf, file: Option<File> }
-impl Drop for PendingFile {
-    fn drop(&mut self) { self.file.take(); let _ = fs::remove_file(&self.path); }
-}
+impl Drop for PendingFile { fn drop(&mut self) { self.file.take(); let _ = fs::remove_file(&self.path); } }
 
 fn remove_cached(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err("无法清理旧安装包，请检查存储空间后重试".into()),
     }
 }
-
 fn cache_filename(name: &str) -> bool {
-    let Some(value) = name.strip_prefix("TypePro-") else { return false; };
-    let version = value.strip_suffix("-mac-arm64.dmg").or_else(|| value.strip_suffix("-android.apk"));
-    version.is_some_and(|version| app_updates::version_parts(version).is_some())
+    name.strip_prefix("TypePro-").and_then(|v| v.strip_suffix("-mac-arm64.dmg").or_else(|| v.strip_suffix("-android.apk")))
+        .is_some_and(|v| app_updates::version_parts(v).is_some())
 }
-
-fn prepare_root(root: &Path) -> Result<()> {
-    fs::create_dir_all(root).map_err(|_| "无法创建更新缓存，请检查存储空间")?;
-    cleanup_parts(root)
-}
-
+fn prepare_root(root: &Path) -> Result<()> { fs::create_dir_all(root).map_err(|_| "无法创建更新缓存，请检查存储空间")?; cleanup_parts(root) }
 fn cleanup_parts(root: &Path) -> Result<()> {
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => (),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => return Err("更新缓存路径无效".into()),
     }
     let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(e) => e, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err("无法读取更新缓存".into()),
     };
     for entry in entries {
         let entry = entry.map_err(|_| "无法读取更新缓存")?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".part")) else { continue; };
-        if cache_filename(name) { remove_cached(&entry.path())?; }
+        if entry.file_name().to_str().and_then(|n| n.strip_suffix(".part")).is_some_and(cache_filename) { remove_cached(&entry.path())?; }
     }
     Ok(())
 }
-
 fn verify(ready: &Ready) -> Result<()> {
-    let metadata = fs::symlink_metadata(&ready.path).map_err(|_| "安装包已不存在，请重新下载")?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != ready.asset.size {
-        return Err("安装包已变化，请重新下载".into());
-    }
-    let mut file = File::open(&ready.path).map_err(|_| "无法读取安装包，请重新下载")?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut count = 0_u64;
+    let meta = fs::symlink_metadata(&ready.path).map_err(|_| "安装包已不存在，请重新下载")?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() != ready.asset.size { return Err("安装包已变化，请重新下载".into()); }
+    let (mut file, mut hash, mut buf, mut count) = (File::open(&ready.path).map_err(|_| "无法读取安装包，请重新下载")?, Sha256::new(), [0_u8; 64 * 1024], 0_u64);
     loop {
-        let size = file.read(&mut buffer).map_err(|_| "无法校验安装包，请重新下载")?;
-        if size == 0 { break; }
-        count += size as u64;
+        let n = file.read(&mut buf).map_err(|_| "无法校验安装包，请重新下载")?;
+        if n == 0 { break; }
+        count += n as u64;
         if count > ready.asset.size { return Err("安装包已变化，请重新下载".into()); }
-        hash.update(&buffer[..size]);
+        hash.update(&buf[..n]);
     }
-    if count != ready.asset.size || format!("{:x}", hash.finalize()) != ready.asset.sha256 {
-        return Err("安装包完整性校验失败，请重新下载".into());
-    }
+    if count != ready.asset.size || format!("{:x}", hash.finalize()) != ready.asset.sha256 { return Err("安装包完整性校验失败，请重新下载".into()); }
     Ok(())
 }
 

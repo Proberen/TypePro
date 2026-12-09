@@ -98,7 +98,7 @@ export function PluginManager({ plugins, onChange, onImport, onOpenSettings }: P
   }
   async function installMarket(entry: MarketPlugin) {
     await run(async () => {
-      const bytes = await command<number[]>('plugin_market_download', { id: entry.id, version: entry.version, sha256: entry.sha256 });
+      const bytes = await command<ArrayBuffer>('plugin_market_download', { id: entry.id, version: entry.version, sha256: entry.sha256 });
       if (!mounted.current) return;
       const previous = current.current.plugins;
       const installed = previous.find(plugin => plugin.manifest.id === entry.id);

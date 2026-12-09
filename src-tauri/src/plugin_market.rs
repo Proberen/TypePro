@@ -1,367 +1,150 @@
-use regex::Regex;
-use reqwest::{header, Client, StatusCode, Url};
+use crate::{net, validate};
+use reqwest::{header, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 type Result<T> = std::result::Result<T, String>;
-const CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/Proberen/typepro-plugins/main/catalog-v3.json";
+const CATALOG_URL: &str = "https://raw.githubusercontent.com/Proberen/typepro-plugins/main/catalog-v3.json";
 const MAX_CATALOG: usize = 1024 * 1024;
 const MAX_PACKAGE: usize = 8 * 1024 * 1024;
 const MAX_PLUGINS: usize = 500;
-const MAX_REDIRECTS: usize = 3;
 const PERMISSIONS: &[&str] = &[
-    "notes.read",
-    "notes.write",
-    "editor.insert",
-    "commands",
-    "panels",
-    "storage",
-    "home.activity",
-    "assistant",
-    "editor.read",
-    "ui",
-    "network",
-    "secrets",
-    "files.pick",
-    "files.export",
+    "notes.read", "notes.write", "editor.insert", "commands", "panels", "storage",
+    "home.activity", "assistant", "editor.read", "ui", "network", "secrets", "files.pick", "files.export",
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Catalog {
-    pub schema_version: u8,
-    pub updated_at: String,
-    pub plugins: Vec<CatalogPlugin>,
-}
+pub struct Catalog { pub schema_version: u8, pub updated_at: String, pub plugins: Vec<CatalogPlugin> }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CatalogPlugin {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    #[serde(
-        default,
-        deserialize_with = "optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
+    pub id: String, pub name: String, pub version: String,
+    #[serde(default, deserialize_with = "optional_text", skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub api_version: u8,
-    pub permissions: Vec<String>,
+    pub api_version: u8, pub permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_origins: Vec<String>,
-    pub download_url: String,
-    pub sha256: String,
-    pub size: usize,
+    pub download_url: String, pub sha256: String, pub size: usize,
 }
 
-// Missing descriptions are optional; an explicit null is not a valid string.
-fn optional_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+fn optional_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
-pub struct Market {
-    client: Client,
-}
+#[derive(Clone, Default)]
+pub struct Market;
 
 impl Market {
-    pub fn new() -> Result<Self> {
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "无法初始化插件市场 TLS 连接")?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let client = Client::builder()
-            .tls_backend_preconfigured(tls)
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("TypePro-Plugin-Market/1")
-            .build()
-            .map_err(|_| "无法初始化插件市场连接")?;
-        Ok(Self { client })
-    }
-
     pub async fn catalog(&self) -> Result<Catalog> {
-        // A fixed public URL keeps this independent of note sync and GitHub credentials.
-        let response = self
-            .client
-            .get(CATALOG_URL)
-            .header(header::ACCEPT, "application/json")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .send()
-            .await
-            .map_err(connection_error)?;
-        check_status(response.status(), true)?;
-        let bytes = read_limited(response, MAX_CATALOG).await?;
-        parse_catalog(&bytes)
+        let resp = net::client()?.get(CATALOG_URL).header(header::ACCEPT, "application/json")
+            .header(header::CACHE_CONTROL, "no-cache").timeout(Duration::from_secs(60))
+            .send().await.map_err(connection_error)?;
+        check_status(resp.status(), true)?;
+        parse_catalog(&net::read_bounded(resp, MAX_CATALOG, "插件市场响应超过容量限制", connection_error).await?)
     }
-
     pub async fn download(&self, id: &str, version: &str, sha256: &str) -> Result<Vec<u8>> {
-        if !valid_id(id)
-            || !version_pattern().is_match(version)
-            || version.len() > 40
-            || !valid_hash(sha256)
-        {
+        if !validate::valid_plugin_id(id) || !validate::valid_semver(version, true) || !validate::valid_sha256(sha256, true) {
             return Err("插件安装请求不正确，请刷新市场后重试".into());
         }
-        // Re-read the trusted catalog and bind the install to the item the user confirmed.
         let catalog = self.catalog().await?;
-        let plugin = select_plugin(&catalog, id, version, sha256)?;
-        self.download_pinned(plugin).await
+        self.download_pinned(select_plugin(&catalog, id, version, sha256)?).await
     }
-
-    // Restores a previously pinned immutable release, even after a newer version is published.
-    // The private sync snapshot supplies the pin; restored code stays disabled until approval.
     pub async fn restore(&self, plugin: CatalogPlugin) -> Result<Vec<u8>> {
-        let catalog = Catalog { schema_version: 1, updated_at: chrono::Utc::now().to_rfc3339(), plugins: vec![plugin] };
-        let raw = serde_json::to_vec(&catalog).map_err(|_| "无法读取插件恢复记录")?;
-        let verified = parse_catalog(&raw)?;
-        let plugin = &verified.plugins[0];
-        let identity = format!("{}@{}", plugin.id, plugin.version);
-        let tag = format!("plugin-{:x}", Sha256::digest(identity.as_bytes()));
-        let expected = format!("https://github.com/Proberen/typepro-plugins/releases/download/{tag}/{}.zip", plugin.id);
-        if plugin.download_url != expected { return Err("插件恢复地址与版本不匹配".into()); }
+        let raw = serde_json::to_vec(&Catalog { schema_version: 1, updated_at: chrono::Utc::now().to_rfc3339(), plugins: vec![plugin] })
+            .map_err(|_| "无法读取插件恢复记录")?;
+        let plugin = &parse_catalog(&raw)?.plugins[0];
+        let tag = format!("plugin-{:x}", Sha256::digest(format!("{}@{}", plugin.id, plugin.version).as_bytes()));
+        if plugin.download_url != format!("https://github.com/Proberen/typepro-plugins/releases/download/{tag}/{}.zip", plugin.id) {
+            return Err("插件恢复地址与版本不匹配".into());
+        }
         self.download_pinned(plugin).await
     }
-
     async fn download_pinned(&self, plugin: &CatalogPlugin) -> Result<Vec<u8>> {
-        let mut url = release_url(&plugin.download_url)?;
-        for redirects in 0..=MAX_REDIRECTS {
-            let response = self
-                .client
-                .get(url.clone())
-                .header(header::ACCEPT, "application/octet-stream")
-                .send()
-                .await
-                .map_err(connection_error)?;
-            if response.status().is_redirection() {
-                if redirects == MAX_REDIRECTS {
-                    return Err("插件下载跳转过多，请稍后重试".into());
-                }
-                let location = response
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .filter(|value| value.len() <= 8192)
-                    .ok_or("插件下载地址无效")?;
-                let target = url.join(location).map_err(|_| "插件下载地址无效")?;
-                if !allowed_download_redirect(&target) {
-                    return Err("插件下载跳转到了不受支持的地址".into());
-                }
-                url = target;
-                continue;
-            }
-            check_status(response.status(), false)?;
-            let bytes = read_limited(response, plugin.size).await?;
-            verify_package(plugin, &bytes)?;
-            return Ok(bytes);
-        }
-        Err("插件下载失败，请稍后重试".into())
+        let resp = net::follow_redirects(release_url(&plugin.download_url)?, 3, Duration::from_secs(60), allowed_download_redirect, connection_error, "插件").await?;
+        check_status(resp.status(), false)?;
+        let bytes = net::read_bounded(resp, plugin.size, "插件市场响应超过容量限制", connection_error).await?;
+        verify_package(plugin, &bytes)?;
+        Ok(bytes)
     }
-}
-
-fn version_pattern() -> Regex {
-    Regex::new(concat!(
-        r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
-        r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)",
-        r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
-    ))
-    .expect("fixed plugin version pattern")
-}
-
-fn valid_id(value: &str) -> bool {
-    (3..=64).contains(&value.len())
-        && value.as_bytes()[0].is_ascii_lowercase()
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(&c))
-}
-
-fn valid_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn parse_catalog(bytes: &[u8]) -> Result<Catalog> {
-    if bytes.len() > MAX_CATALOG {
-        return Err("插件市场清单超过容量限制".into());
-    }
-    let mut catalog: Catalog =
-        serde_json::from_slice(bytes).map_err(|_| "插件市场清单格式不正确")?;
-    if catalog.schema_version != 1
-        || catalog.plugins.len() > MAX_PLUGINS
-        || catalog.updated_at.len() > 40
-        || chrono::DateTime::parse_from_rfc3339(&catalog.updated_at).is_err()
-    {
+    if bytes.len() > MAX_CATALOG { return Err("插件市场清单超过容量限制".into()); }
+    let mut catalog: Catalog = serde_json::from_slice(bytes).map_err(|_| "插件市场清单格式不正确")?;
+    if catalog.schema_version != 1 || catalog.plugins.len() > MAX_PLUGINS || catalog.updated_at.len() > 40 || chrono::DateTime::parse_from_rfc3339(&catalog.updated_at).is_err() {
         return Err("插件市场清单版本或内容不受支持".into());
     }
-    let version = version_pattern();
     let mut ids = BTreeSet::new();
-    for plugin in &mut catalog.plugins {
-        if !valid_id(&plugin.id)
-            || !ids.insert(plugin.id.clone())
-            || plugin.name.trim().is_empty()
-            || plugin.name.encode_utf16().count() > 60
-            || plugin.version.len() > 40
-            || !version.is_match(&plugin.version)
-            || !matches!(plugin.api_version, 1 | 2 | 3)
-            || (plugin.api_version == 1 && plugin.permissions.iter().any(|p| !matches!(p.as_str(), "notes.read" | "notes.write" | "editor.insert" | "commands" | "panels")))
-            || (plugin.api_version == 2 && plugin.permissions.iter().any(|p| matches!(p.as_str(), "editor.read" | "ui" | "network" | "secrets" | "files.pick" | "files.export")))
-            || (plugin.api_version == 3 && plugin.permissions.iter().any(|p| matches!(p.as_str(), "home.activity" | "assistant")))
-            || plugin
-                .description
-                .as_ref()
-                .is_some_and(|value| value.encode_utf16().count() > 300)
-            || plugin
-                .permissions
-                .iter()
-                .any(|permission| !PERMISSIONS.contains(&permission.as_str()))
-            || !valid_hash(&plugin.sha256)
-            || plugin.size == 0
-            || plugin.size > MAX_PACKAGE
-        {
-            return Err("插件市场含有无效的插件信息，请稍后刷新".into());
-        }
-        if plugin.network_origins.len() > 32 || (!plugin.network_origins.is_empty()
-            && (plugin.api_version != 3 || !plugin.permissions.iter().any(|p| p == "network"))) {
+    for p in &mut catalog.plugins {
+        if !validate::valid_plugin_id(&p.id) || !ids.insert(p.id.clone()) || p.name.trim().is_empty() || p.name.encode_utf16().count() > 60
+            || !validate::valid_semver(&p.version, true) || !matches!(p.api_version, 1 | 2 | 3)
+            || (p.api_version == 1 && p.permissions.iter().any(|x| !matches!(x.as_str(), "notes.read" | "notes.write" | "editor.insert" | "commands" | "panels")))
+            || (p.api_version == 2 && p.permissions.iter().any(|x| matches!(x.as_str(), "editor.read" | "ui" | "network" | "secrets" | "files.pick" | "files.export")))
+            || (p.api_version == 3 && p.permissions.iter().any(|x| matches!(x.as_str(), "home.activity" | "assistant")))
+            || p.description.as_ref().is_some_and(|v| v.encode_utf16().count() > 300)
+            || p.permissions.iter().any(|x| !PERMISSIONS.contains(&x.as_str()))
+            || !validate::valid_sha256(&p.sha256, true) || p.size == 0 || p.size > MAX_PACKAGE
+        { return Err("插件市场含有无效的插件信息，请稍后刷新".into()); }
+        if p.network_origins.len() > 32 || (!p.network_origins.is_empty() && (p.api_version != 3 || !p.permissions.iter().any(|x| x == "network"))) {
             return Err("插件网络权限无效".into());
         }
         let mut origins = BTreeSet::new();
-        for value in &plugin.network_origins {
-            let url = Url::parse(value).map_err(|_| "插件网络来源无效")?;
-            let origin = url.origin().ascii_serialization();
-            if value.contains('*') || url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty()
-                || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
-                || url.path() != "/" || (value != &origin && value != &format!("{origin}/"))
-                || !origins.insert(origin) { return Err("插件网络来源无效".into()); }
+        for v in &p.network_origins {
+            if !origins.insert(validate::canonical_https_origin(v).map_err(|_| "插件网络来源无效")?) { return Err("插件网络来源无效".into()); }
         }
-        plugin.network_origins = origins.into_iter().collect();
-        release_url(&plugin.download_url)?;
-        plugin.name = plugin.name.trim().to_owned();
-        let mut permissions = BTreeSet::new();
-        plugin
-            .permissions
-            .retain(|permission| permissions.insert(permission.clone()));
+        p.network_origins = origins.into_iter().collect();
+        release_url(&p.download_url)?;
+        p.name = p.name.trim().to_owned();
+        let mut perms = BTreeSet::new();
+        p.permissions.retain(|x| perms.insert(x.clone()));
     }
     Ok(catalog)
 }
 
-fn select_plugin<'a>(
-    catalog: &'a Catalog,
-    id: &str,
-    version: &str,
-    sha256: &str,
-) -> Result<&'a CatalogPlugin> {
-    let plugin = catalog
-        .plugins
-        .iter()
-        .find(|plugin| plugin.id == id)
-        .ok_or("此插件已从市场移除，请刷新后重试")?;
-    if plugin.version != version || plugin.sha256 != sha256 {
-        return Err("此插件的发布内容已更新，请刷新市场并重新确认安装".into());
-    }
-    Ok(plugin)
+fn select_plugin<'a>(catalog: &'a Catalog, id: &str, version: &str, sha256: &str) -> Result<&'a CatalogPlugin> {
+    let p = catalog.plugins.iter().find(|p| p.id == id).ok_or("此插件已从市场移除，请刷新后重试")?;
+    if p.version != version || p.sha256 != sha256 { return Err("此插件的发布内容已更新，请刷新市场并重新确认安装".into()); }
+    Ok(p)
 }
 
-fn plain_https(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port_or_known_default() == Some(443)
-        && url.fragment().is_none()
+fn safe_segment(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 160 && v != "." && v != ".." && v.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
-fn safe_segment(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 160
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-}
-
-fn release_url(value: &str) -> Result<Url> {
+pub(crate) fn release_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|_| "插件下载地址无效")?;
     let parts: Vec<_> = url.path().split('/').skip(1).collect();
-    if value.len() > 512
-        || !plain_https(&url)
-        || url.host_str() != Some("github.com")
-        || url.query().is_some()
-        || parts.len() != 6
-        || parts[..4] != ["Proberen", "typepro-plugins", "releases", "download"]
-        || !safe_segment(parts[4])
-        || !safe_segment(parts[5])
-        || !parts[5].ends_with(".zip")
-    {
-        return Err("插件下载地址不属于 TypePro 插件仓库".into());
-    }
+    if value.len() > 512 || !net::plain_https(&url) || url.host_str() != Some("github.com") || url.query().is_some()
+        || parts.len() != 6 || parts[..4] != ["Proberen", "typepro-plugins", "releases", "download"]
+        || !safe_segment(parts[4]) || !safe_segment(parts[5]) || !parts[5].ends_with(".zip")
+    { return Err("插件下载地址不属于 TypePro 插件仓库".into()); }
     Ok(url)
 }
 
 fn allowed_download_redirect(url: &Url) -> bool {
-    if !plain_https(url) {
-        return false;
-    }
-    match url.host_str() {
+    net::plain_https(url) && match url.host_str() {
         Some("github.com") => release_url(url.as_str()).is_ok(),
-        Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => {
-            url.path().starts_with("/github-production-release-asset/")
-        }
+        Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => url.path().starts_with("/github-production-release-asset/"),
         _ => false,
     }
 }
 
-fn connection_error(error: reqwest::Error) -> String {
-    if error.is_timeout() {
-        "插件市场连接超时，请稍后重试"
-    } else {
-        "无法连接插件市场，请检查网络后重试"
-    }
-    .into()
+fn connection_error(e: reqwest::Error) -> String {
+    if e.is_timeout() { "插件市场连接超时，请稍后重试" } else { "无法连接插件市场，请检查网络后重试" }.into()
 }
 
 fn check_status(status: StatusCode, catalog: bool) -> Result<()> {
-    if status.is_success() {
-        return Ok(());
-    }
+    if status.is_success() { return Ok(()); }
     Err(match status.as_u16() {
         404 if catalog => "插件市场尚未发布，请稍后刷新",
         404 => "插件包尚未发布或已移除，请刷新市场后重试",
         403 | 429 => "插件市场请求受限，请稍后重试",
         500..=599 => "GitHub 服务暂不可用，请稍后重试",
         _ => "插件市场请求失败，请稍后重试",
-    }
-    .into())
-}
-
-async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err("插件市场响应超过容量限制".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(connection_error)? {
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err("插件市场响应超过容量限制".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    }.into())
 }
 
 fn verify_package(plugin: &CatalogPlugin, bytes: &[u8]) -> Result<()> {

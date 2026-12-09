@@ -68,11 +68,11 @@ export function useAppUpdates(ready: boolean): AppUpdatesController {
       if (shouldCheck(lastAttemptAt.current, Date.now(), document.visibilityState)) void check();
     };
     checkWhenDue();
-    const timer = window.setInterval(checkWhenDue, 60_000);
     document.addEventListener("visibilitychange", checkWhenDue);
+    window.addEventListener("focus", checkWhenDue);
     return () => {
-      window.clearInterval(timer);
       document.removeEventListener("visibilitychange", checkWhenDue);
+      window.removeEventListener("focus", checkWhenDue);
     };
   }, [check, ready]);
 

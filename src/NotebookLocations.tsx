@@ -2,7 +2,7 @@ import { ArrowDown, Check, FolderOpen } from 'lucide-react';
 import { useEffect, useId, useState } from 'react';
 import Modal from './Modal';
 import { command, getNotebookLocation, pickNotebookDirectory, type NotebookLocation } from './lib/bridge';
-import type { Notebook } from './lib/types';
+import type { IndexedNotebook } from './lib/types';
 import './notebook-locations.css';
 
 export function directoryError(path: string | null) {
@@ -31,7 +31,7 @@ export function NotebookDirectoryField({ value, onChange, disabled = false }: { 
   </fieldset>;
 }
 
-export default function NotebookLocations({ notebook, onMigrate, onClose, initialError = '' }: { initialError?: string; notebook: Notebook; onMigrate: (path: string | null) => Promise<NotebookLocation>; onClose: () => void }) {
+export default function NotebookLocations({ notebook, onMigrate, onClose, initialError = '' }: { initialError?: string; notebook: IndexedNotebook; onMigrate: (path: string | null) => Promise<NotebookLocation>; onClose: () => void }) {
   const [location, setLocation] = useState<NotebookLocation | null>(null);
   const [candidate, setCandidate] = useState<string | null>(null);
   const [step, setStep] = useState<'settings' | 'choose' | 'review' | 'done'>('settings');

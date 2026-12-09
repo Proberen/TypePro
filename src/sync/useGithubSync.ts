@@ -11,8 +11,10 @@ export interface GithubSyncOptions {
   ready: boolean;
   collect: () => void;
   flush: () => Promise<void>;
+  /** Optional on-demand full-workspace loader for O(1) lazy vault architectures. */
+  loadFull?: () => Promise<Workspace | null>;
   /** Must synchronously update current and preserve local plugins. */
-  apply: (notebooks: Notebook[], extensions?: ExtensionState) => void;
+  apply: (notebooks: Notebook[], extensions?: ExtensionState) => void | Promise<void>;
 }
 export type GithubSyncCallbacks = Omit<GithubSyncProps, "state" | "onClose">;
 
@@ -28,7 +30,13 @@ export async function synchronizeGithubWorkspace(
   api: Pick<typeof githubNative, "readRemote" | "publish" | "checkpoint" | "status"> = githubNative,
   check: () => void = () => {},
 ): Promise<{ status: NativeGithubStatus; conflicts: number } | undefined> {
-  if (!getOptions().ready || !getOptions().current.current) return;
+  if (!getOptions().ready) return;
+  if (getOptions().loadFull) {
+    getOptions().collect();
+    await getOptions().flush();
+    getOptions().current.current = await getOptions().loadFull!();
+  }
+  if (!getOptions().current.current) return;
   for (let attempt = 0; attempt < 3; attempt++) {
     check();
     getOptions().collect();
@@ -67,7 +75,7 @@ export async function synchronizeGithubWorkspace(
       // Collect debounced editor changes before comparing references as well.
       getOptions().collect();
       if (getOptions().current.current !== latest) continue;
-      if (!equal(local, reconciled.workspace)) getOptions().apply(reconciled.workspace.notebooks, reconciled.workspace.extensions);
+      if (!equal(local, reconciled.workspace)) await getOptions().apply(reconciled.workspace.notebooks, reconciled.workspace.extensions);
       conflicts += reconciled.conflicts;
       break;
     }
@@ -138,7 +146,7 @@ export function useGithubSync(options: GithubSyncOptions): { state: GithubSyncSt
   }
 
   async function synchronize(generation: number) {
-    if (!optionsRef.current.ready || !optionsRef.current.current.current) return;
+    if (!optionsRef.current.ready || (!optionsRef.current.current.current && !optionsRef.current.loadFull)) return;
     patch({ status: "syncing", error: "", notice: "" });
     const result = await synchronizeGithubWorkspace(() => optionsRef.current, githubNative, () => check(generation));
     if (result) { adopt(result.status); patch({ status: "idle", conflictCount: result.conflicts }); }

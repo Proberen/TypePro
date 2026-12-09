@@ -163,17 +163,24 @@ export function listPluginData(state: ExtensionState | undefined, pluginId: stri
   return entries.map(entry => ({ key: identifier(entry.key, KEY), value: json(entry.value) }));
 }
 export function putPluginData(state: ExtensionState | undefined, pluginId: string, key: string, value: JsonValue): ExtensionState {
-  const normalized = normalizeExtensions(state), previous = normalized.entries.find(item => item.pluginId === pluginId && item.key === key);
-  const data = json(value);
-  if (previous && !previous.deleted && JSON.stringify(previous.value) === JSON.stringify(data)) return normalized;
-  const entry: ExtensionEntry = { pluginId, key, value: data, updatedAt: nextTimestamp(previous), deviceId: extensionDeviceId() };
-  return normalizeExtensions({ ...normalized, entries: [...normalized.entries.filter(item => item !== previous), entry] });
+  const base = state ?? emptyExtensions();
+  const pid = identifier(pluginId, ID), k = identifier(key, KEY), data = json(value);
+  const previous = base.entries.find(item => item.pluginId === pid && item.key === k);
+  if (previous && !previous.deleted && JSON.stringify(previous.value) === JSON.stringify(data)) return base;
+  if (!previous && base.entries.length >= EXTENSION_LIMITS.entries) throw new Error('插件同步记录超过数量限制');
+  const entry: ExtensionEntry = { pluginId: pid, key: k, value: data, updatedAt: nextTimestamp(previous), deviceId: extensionDeviceId() };
+  const entries = [...base.entries.filter(item => item !== previous), entry].sort((a, b) => compare(`${a.pluginId}:${a.key}`, `${b.pluginId}:${b.key}`));
+  return { ...base, entries };
 }
 export function removePluginData(state: ExtensionState | undefined, pluginId: string, key: string): ExtensionState {
-  const normalized = normalizeExtensions(state), previous = normalized.entries.find(item => item.pluginId === pluginId && item.key === key);
-  if (previous?.deleted) return normalized;
-  const entry: ExtensionEntry = { pluginId, key, value: null, updatedAt: nextTimestamp(previous), deviceId: extensionDeviceId(), deleted: true };
-  return normalizeExtensions({ ...normalized, entries: [...normalized.entries.filter(item => item !== previous), entry] });
+  const base = state ?? emptyExtensions();
+  const pid = identifier(pluginId, ID), k = identifier(key, KEY);
+  const previous = base.entries.find(item => item.pluginId === pid && item.key === k);
+  if (previous?.deleted) return base;
+  if (!previous && base.entries.length >= EXTENSION_LIMITS.entries) throw new Error('插件同步记录超过数量限制');
+  const entry: ExtensionEntry = { pluginId: pid, key: k, value: null, updatedAt: nextTimestamp(previous), deviceId: extensionDeviceId(), deleted: true };
+  const entries = [...base.entries.filter(item => item !== previous), entry].sort((a, b) => compare(`${a.pluginId}:${a.key}`, `${b.pluginId}:${b.key}`));
+  return { ...base, entries };
 }
 export function recordInstallation(state: ExtensionState | undefined, plugin: InstalledPlugin | null, id = plugin?.manifest.id): ExtensionState {
   const normalized = normalizeExtensions(state), previous = normalized.installs.find(item => item.id === id);

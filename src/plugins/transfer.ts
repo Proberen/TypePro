@@ -1,3 +1,4 @@
+import { invoke } from '@tauri-apps/api/core';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { command, native } from '../lib/bridge';
@@ -32,7 +33,7 @@ export async function savePluginFile(inputName: unknown, inputBytes: unknown) {
   const bytes = new Uint8Array(inputBytes);
   if (native) {
     const path = await save({ title: '导出文件', defaultPath: inputName }); if (!path) return false;
-    if (path.startsWith('content://')) await command('write_transfer_uri', { uri: path, bytes: inputBytes }); else await writeFile(path, bytes);
+    if (path.startsWith('content://')) await invoke<void>('write_transfer_uri', bytes, { headers: { 'x-transfer-uri': path } }); else await writeFile(path, bytes);
   } else {
     const url = URL.createObjectURL(new Blob([bytes])); const link = document.createElement('a'); link.href = url; link.download = inputName; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }

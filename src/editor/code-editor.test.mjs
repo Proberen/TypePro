@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import test from 'node:test';
 import { EditorSelection, Transaction } from '@codemirror/state';
 import { deleteBracketPair, insertBracket } from '@codemirror/autocomplete';
@@ -7,9 +6,7 @@ import { indentLess, indentWithTab, redo, undo } from '@codemirror/commands';
 import { javascript } from '@codemirror/lang-javascript';
 import { syntaxTree } from '@codemirror/language';
 import { createCodeEditorState, formattedCodeTransaction, safeCodeFence } from './code-editor-state.ts';
-
-const require = createRequire(import.meta.url);
-require('vditor/dist/js/lute/lute.min.js');
+import { parseMarkdown, serializeMarkdown } from './markdown.ts';
 
 function editor(value, extensions = []) {
   let state = createCodeEditorState(value, extensions);
@@ -70,19 +67,20 @@ test('bracket completion and paired deletion retain the code selection', () => {
 });
 
 test('code containing Markdown fences roundtrips without terminating its block', () => {
-  const lute = globalThis.Lute.New(); lute.SetVditorIR(true); lute.SetSanitize(true);
-  const code = 'const fence = "```";\nconst raw = "<script>不会执行</script>";\n';
+  const code = 'const fence = "```";\nconst raw = "<script>不会执行</script>";';
   const fence = safeCodeFence(code, '```');
   assert.equal(fence, '````');
   assert.equal(safeCodeFence('plain', '~~~~~'), '~~~~~');
   assert.equal(safeCodeFence('~~~', '~~~'), '~~~~');
-  const source = `${fence}javascript\n${code}${fence}\n`;
-  const ir = lute.Md2VditorIRDOM(source);
-  const decorated = ir.replace('data-type="code-block"', 'data-type="code-block" class="note-code-editable" contenteditable="false"')
-    .replace('</pre>', '</pre><div class="vditor-ir__preview note-code-preview" data-render="1" contenteditable="false"><div class="cm-editor"><div class="cm-line">WIDGET MUST NOT LEAK</div></div></div>');
-  const result = lute.VditorIRDOM2Md(decorated);
-  assert.equal(result, lute.VditorIRDOM2Md(ir));
-  assert.doesNotMatch(result, /WIDGET MUST NOT LEAK|cm-editor|contenteditable/);
+  const source = `${fence}javascript\n${code}\n${fence}\n`;
+  const doc = parseMarkdown(source);
+  assert.equal(doc.childCount, 1);
+  assert.equal(doc.firstChild.type.name, 'code_block');
+  assert.equal(doc.firstChild.textContent, code);
+  const result = serializeMarkdown(doc);
   assert.match(result, /const fence = "```"/);
-  assert.equal((lute.Md2HTML(result).match(/<pre>/g) || []).length, 1);
+  assert.match(result, /^````javascript\n/m);
+  const reparsed = parseMarkdown(result);
+  assert.equal(reparsed.childCount, 1);
+  assert.equal(reparsed.firstChild.textContent, code);
 });

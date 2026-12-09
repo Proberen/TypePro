@@ -3,18 +3,18 @@ package com.localnotes.notebook
 import android.app.Activity
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.Base64
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
 
 @InvokeArg
 class TransferArgs {
     lateinit var uri: String
-    var base64: String = ""
+    var filePath: String = ""
 }
 
 /** Uses only access already granted by Android's system document picker. */
@@ -31,14 +31,17 @@ class TransferPlugin(private val activity: Activity) : Plugin(activity) {
         Thread({
             try {
                 val args = invoke.parseArgs(TransferArgs::class.java)
-                require(args.base64.length <= 180_000_000) { "File exceeds transfer limit" }
-                val data = Base64.decode(args.base64, Base64.DEFAULT)
-                require(data.size <= 128 * 1024 * 1024) { "File exceeds transfer limit" }
-                // Keep the provider-owned descriptor alive until all bytes are written and flushed.
-                activity.contentResolver.openOutputStream(contentUri(args.uri), "wt")?.use { output ->
-                    output.write(data)
-                    output.flush()
-                } ?: throw IllegalStateException("Cannot open destination")
+                val cacheRoot = activity.cacheDir.canonicalFile
+                val source = File(args.filePath).canonicalFile
+                require(source.parentFile == cacheRoot && source.isFile && source.length() <= 128L * 1024 * 1024) {
+                    "Invalid transfer source"
+                }
+                source.inputStream().use { input ->
+                    activity.contentResolver.openOutputStream(contentUri(args.uri), "wt")?.use { output ->
+                        input.copyTo(output, 64 * 1024)
+                        output.flush()
+                    } ?: throw IllegalStateException("Cannot open destination")
+                }
                 invoke.resolve(JSObject())
             } catch (error: Exception) {
                 invoke.reject(error.message ?: "Cannot export file")
