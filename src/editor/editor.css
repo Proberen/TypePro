@@ -59,7 +59,7 @@
 .editor-surface {
   flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden;
   position: relative; scroll-padding-top: 72px;
-  padding: 28px max(28px, calc((100% - var(--document-max-width)) / 2)) 160px;
+  padding: 28px max(28px, calc((100% - var(--document-max-width)) / 2)) 160px max(60px, calc((100% - var(--document-max-width)) / 2));
 }
 .tp-prosemirror-host.is-hidden { display: none; }
 .markdown-source-host { min-height: 60vh; }
@@ -195,23 +195,67 @@
 }
 .tp-block-menu button { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-radius: 6px; font-size: 12px; }
 .tp-block-menu button:hover { background: var(--accent-wash); color: var(--accent-text); }
+.tp-block-handle > button { cursor: grab; touch-action: none; }
+.tp-block-handle > button:active { cursor: grabbing; }
+.tp-drop-indicator {
+  position: absolute; left: max(60px, calc((100% - var(--document-max-width)) / 2)); right: max(28px, calc((100% - var(--document-max-width)) / 2));
+  height: 2.5px; border-radius: 999px; background: var(--accent); pointer-events: none; z-index: 26;
+  box-shadow: 0 0 0 2px var(--accent-wash);
+}
+
+/* Live Table of Contents Block */
+.tp-toc {
+  margin: 1em 0; padding: 12px 16px; border-radius: var(--radius-md);
+  background: var(--soft); border: 1px solid var(--border);
+}
+.tp-toc-title { font-size: 11.5px; font-weight: 650; color: var(--muted); letter-spacing: 0.02em; margin-bottom: 6px; }
+.tp-toc-empty { font-size: 12.5px; color: var(--muted); padding: 2px 0; }
+.tp-toc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.tp-toc-item { margin: 0; }
+.tp-toc-link {
+  display: block; width: 100%; text-align: left; padding: 4px 8px; border-radius: 6px;
+  font-size: 13px; color: var(--body-text); transition: background 0.14s, color 0.14s;
+}
+.tp-toc-link:hover { background: var(--accent-wash); color: var(--accent-text); }
 
 /* Find Bar & Highlight Decorations */
 .tp-find-hit { background: rgba(250, 204, 21, 0.35); border-radius: 3px; }
 .tp-find-hit.is-current { background: rgba(245, 158, 11, 0.65); outline: 1.5px solid #d97706; }
 
-.editor-find-bar {
-  position: absolute; top: 52px; right: 20px; z-index: 28; width: 340px; max-width: calc(100% - 28px);
-  padding: 10px; border-radius: var(--radius-md); background: var(--glass-strong);
+.note-find-bar {
+  position: absolute; top: 52px; right: 20px; z-index: 28; width: 380px; max-width: calc(100% - 28px);
+  padding: 10px 11px; border-radius: var(--radius-md); background: var(--glass-strong);
   -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border); box-shadow: var(--shadow), inset 0 1px 0 var(--hairline);
   display: flex; flex-direction: column; gap: 7px;
 }
-.editor-find-row { display: flex; align-items: center; gap: 5px; }
-.editor-find-row input { flex: 1; min-width: 0; border: 1px solid var(--border); background: var(--canvas); border-radius: 7px; padding: 5px 9px; font-size: 12.5px; }
-.editor-find-row button { padding: 4px 7px; border-radius: 6px; font-size: 12px; color: var(--muted); }
-.editor-find-row button:hover, .editor-find-row button.active { background: var(--accent-wash); color: var(--accent-text); }
-.editor-find-count { font-size: 11px; color: var(--muted); min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
+.markdown-editor.mode-read .note-find-bar,
+.markdown-editor.mode-source .note-find-bar { top: 12px; }
+.note-find-row { display: flex; align-items: center; gap: 5px; }
+.note-replace-row { padding-left: 33px; }
+.note-find-input {
+  flex: 1; min-width: 0; height: 30px; border: 1px solid var(--border); background: var(--canvas);
+  color: var(--text); border-radius: 7px; padding: 0 9px; font-size: 12.5px; outline: none;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+.note-find-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2.5px var(--accent-wash); }
+.note-find-icon-btn, .note-find-case-btn, .note-find-action-btn {
+  height: 28px; border-radius: 6px; font-size: 12px; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  transition: background 0.14s, color 0.14s;
+}
+.note-find-icon-btn { width: 28px; padding: 0; }
+.note-find-case-btn { min-width: 28px; padding: 0 6px; font-weight: 600; font-size: 11.5px; }
+.note-find-action-btn {
+  padding: 0 10px; border: 1px solid var(--border); background: var(--canvas); color: var(--text); font-weight: 500;
+}
+.note-find-icon-btn:hover:not(:disabled), .note-find-case-btn:hover:not(:disabled),
+.note-find-action-btn:hover:not(:disabled),
+.note-find-icon-btn.is-active, .note-find-case-btn.is-active {
+  background: var(--accent-wash); color: var(--accent-text); border-color: var(--accent-ring);
+}
+.note-find-icon-btn:disabled, .note-find-action-btn:disabled { opacity: 0.4; cursor: default; }
+.note-find-count { font-size: 11px; color: var(--muted); min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 /* Frosted Slash Menu & Dialogs */
 .editor-slash-menu {
@@ -258,5 +302,6 @@
 .table-header-option, .table-size-label { font-size: 12px; color: var(--muted); text-align: center; }
 
 @media (max-width: 700px) {
-  .editor-surface { padding: 18px 16px 120px; }
+  .editor-surface { padding: 52px 16px 120px; }
+  .tp-drop-indicator { left: 16px; right: 16px; }
 }

@@ -197,6 +197,21 @@ function preprocessMarkdown(raw: string): { text: string; blocks: Map<string, PM
     if (/^\s*\[TOC\]\s*$/i.test(line)) { out.push(stash(S.nodes.toc.create())); continue; }
     const fnDef = line.match(/^\[\^([^\s\]]+)\]:\s*(.*)$/);
     if (fnDef) { out.push(stash(S.nodes.footnote_def.create({ label: fnDef[1] }, parseInlineMd(fnDef[2])))); continue; }
+    const alphaStart = line.match(/^ {0,3}([a-z])\.\s+(.+)$/);
+    if (alphaStart && (alphaStart[1] === 'a' || /^ {0,3}[a-z]\.\s+.+$/.test(lines[i + 1] || ''))) {
+      const items: PMNode[] = [];
+      const start = alphaStart[1].charCodeAt(0) - 96;
+      let j = i;
+      while (j < lines.length) {
+        const m = lines[j].match(/^ {0,3}([a-z])\.\s+(.+)$/);
+        if (!m) break;
+        items.push(S.nodes.list_item.create({ indent: 0, checked: null }, [S.nodes.paragraph.create(null, parseInlineMd(m[2]))]));
+        j++;
+      }
+      out.push(stash(S.nodes.ordered_list.create({ start, listType: 'alpha' }, items)));
+      i = j - 1;
+      continue;
+    }
     out.push(line);
   }
   return { text: out.join('\n'), blocks };
@@ -397,10 +412,10 @@ function serializeListMarkdown(node: PMNode, prefix: string): string {
 
 function serializeTable(node: PMNode): string {
   const rows: string[][] = [], aligns: (string | null)[] = [];
-  node.forEach((row, _, rIdx) => {
+  node.forEach((row) => {
     const cells: string[] = [];
     row.forEach((cell, __, cIdx) => {
-      if (rIdx === 0) aligns[cIdx] = (cell.attrs.align as string | null) || null;
+      if (!aligns[cIdx] && cell.attrs.align) aligns[cIdx] = String(cell.attrs.align);
       cells.push(serializeInline(cell.content).replace(/\|/g, '\\|').replace(/\n/g, '<br>'));
     });
     rows.push(cells);

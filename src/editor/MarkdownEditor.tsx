@@ -11,7 +11,7 @@ import SlashMenu from './SlashMenu';
 import { changeSourceFormat, headingSourceOffsets, type EditorCommand } from './commands';
 import { docPlainText, extractHeadings, parseMarkdown, serializeMarkdown, type EditorHeading } from './markdown';
 import { buildNodeViews } from './nodeviews';
-import { buildEditorPlugins, deleteBlockAt, executeEditorCommand, findPluginKey, inspectToolbarState, moveBlockByStep } from './plugins';
+import { buildEditorPlugins, deleteBlockAt, executeEditorCommand, findPluginKey, inspectToolbarState, moveBlockByStep, moveBlockToIndex } from './plugins';
 import { sanitizeLinkHref } from './schema';
 import './editor.css';
 
@@ -84,11 +84,15 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   const headingsRef = useRef<EditorHeading[]>([]);
   const changeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pluginsRef = useRef<ReturnType<typeof buildEditorPlugins> | null>(null);
+  const editableListenersRef = useRef(new Set<(editable: boolean) => void>());
+  const docListenersRef = useRef(new Set<(doc: ReturnType<typeof parseMarkdown>) => void>());
+  const dragSuppressClickRef = useRef(false);
 
   const [toolbar, setToolbar] = useState<ToolbarActiveState>(DEFAULT_ACTIVE);
   const [inTable, setInTable] = useState(false);
   const [slash, setSlash] = useState<{ x: number; y: number; query?: string; from?: number; to?: number } | null>(null);
   const [blockHandle, setBlockHandle] = useState<{ pos: number; top: number; left: number; menuOpen: boolean } | null>(null);
+  const [dropGuide, setDropGuide] = useState<{ top: number; index: number } | null>(null);
   const [tableOpen, setTableOpen] = useState(false);
   const [linkDialog, setLinkDialog] = useState<{ label: string; url: string; error: string } | null>(null);
   const [flow, setFlow] = useState<{ source: string; commit: (next: string) => void } | null>(null);
@@ -180,6 +184,9 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         resolveAssetUrl: (src) => propsRef.current.resolveAsset(src),
         onOpenFlow: (source, commit) => setFlow({ source, commit }),
         onError: (msg) => propsRef.current.onError?.(msg),
+        onEditableChange: (cb) => { editableListenersRef.current.add(cb); return () => editableListenersRef.current.delete(cb); },
+        onDocChange: (cb) => { docListenersRef.current.add(cb); return () => docListenersRef.current.delete(cb); },
+        scrollToHeading: (idx) => { mount.querySelectorAll('h1,h2,h3,h4,h5,h6')[idx]?.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
       }),
       handlePaste: (v, e) => uploadImages(v, e.clipboardData?.files) && (e.preventDefault(), true),
       handleDrop: (v, e) => uploadImages(v, e.dataTransfer?.files) && (e.preventDefault(), true),
@@ -192,6 +199,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         const fs = findPluginKey.getState(nextState);
         if (fs) setFind((f) => (f.total === fs.matches.length && f.index === fs.index ? f : { ...f, total: fs.matches.length, index: fs.index }));
         if (tr.docChanged) {
+          docListenersRef.current.forEach((fn) => fn(nextState.doc));
           dirtyRef.current = true;
           clearTimeout(changeTimer.current);
           changeTimer.current = setTimeout(() => emitChange(view), 80);
@@ -238,6 +246,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     dirtyRef.current = false;
     prevPlainRef.current = docPlainText(doc);
     view.updateState(EditorState.create({ doc, plugins: pluginsRef.current }));
+    docListenersRef.current.forEach((fn) => fn(doc));
     syncHeadings(extractHeadings(doc));
     setBlockHandle(null); setSlash(null);
     if (surfaceRef.current && isNewDoc) surfaceRef.current.scrollTop = 0;
@@ -246,8 +255,10 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   useEffect(() => {
     const view = viewRef.current;
     if (view && props.mode !== 'source') {
-      view.setProps({ editable: () => props.mode === 'edit' });
+      const editable = props.mode === 'edit';
+      view.setProps({ editable: () => editable });
       view.updateState(view.state);
+      editableListenersRef.current.forEach((fn) => fn(editable));
     }
     if (props.mode !== 'source') { sourceCmRef.current?.destroy(); sourceCmRef.current = null; return; }
     const host = sourceMountRef.current;
@@ -311,6 +322,51 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     setBlockHandle(null);
   };
 
+  const startBlockDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 || !blockHandle || !viewRef.current || !surfaceRef.current || !pmMountRef.current) return;
+    const sourcePos = blockHandle.pos, startY = e.clientY;
+    const surface = surfaceRef.current, pmRoot = pmMountRef.current.querySelector('.ProseMirror');
+    if (!pmRoot) return;
+    let dragging = false;
+    let targetIndex = -1;
+
+    const computeDrop = (clientY: number) => {
+      const box = surface.getBoundingClientRect();
+      const children = Array.from(pmRoot.children) as HTMLElement[];
+      if (!children.length) return null;
+      for (let i = 0; i < children.length; i++) {
+        const r = children[i].getBoundingClientRect();
+        if (clientY < r.top + r.height / 2) return { index: i, top: r.top - box.top + surface.scrollTop - 2 };
+      }
+      const last = children[children.length - 1].getBoundingClientRect();
+      return { index: children.length, top: last.bottom - box.top + surface.scrollTop + 2 };
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragging && Math.abs(ev.clientY - startY) < 5) return;
+      if (!dragging) {
+        dragging = true;
+        dragSuppressClickRef.current = true;
+        setBlockHandle((p) => (p ? { ...p, menuOpen: false } : null));
+      }
+      const drop = computeDrop(ev.clientY);
+      if (drop) { targetIndex = drop.index; setDropGuide(drop); }
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setDropGuide(null);
+      if (dragging && targetIndex >= 0 && viewRef.current) {
+        const tr = moveBlockToIndex(viewRef.current.state, sourcePos, targetIndex);
+        if (tr) viewRef.current.dispatch(tr.scrollIntoView());
+        setBlockHandle(null);
+      }
+      setTimeout(() => { dragSuppressClickRef.current = false; }, 0);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   return (
     <section className={`markdown-editor mode-${props.mode}`}>
       <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => {
@@ -329,17 +385,20 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         onStep={stepFind} onReplaceCurrent={() => replaceFind(false)} onReplaceAll={() => replaceFind(true)}
         onClose={() => { setFind((f) => ({ ...f, open: false })); viewRef.current?.focus(); }} />
       <div className="editor-body-flex">
+        {props.documentTools}
         {props.documentOutline}
         <div ref={surfaceRef} className="editor-surface" onScroll={handleScroll} onMouseLeave={() => setBlockHandle((p) => (p?.menuOpen ? p : null))}>
-          {props.documentTools}
           {props.mode === 'edit' && inTable && (
             <div className="tp-table-bar" role="toolbar" aria-label="表格操作" onMouseDown={(e) => e.preventDefault()}>
               {TABLE_ACTIONS.map((a, i) => a ? <button key={a[0]} type="button" className={a[2] ? 'danger-text' : undefined} onClick={() => runCommand(a[0])}>{a[1]}</button> : <span key={i} className="tool-separator" />)}
             </div>
           )}
+          {dropGuide && <div className="tp-drop-indicator" style={{ top: dropGuide.top }} />}
           {props.mode === 'edit' && blockHandle && (
             <div className="tp-block-handle" style={{ top: blockHandle.top, left: blockHandle.left }}>
-              <button type="button" aria-label="组件操作" onClick={() => setBlockHandle((p) => (p ? { ...p, menuOpen: !p.menuOpen } : null))}><GripVertical size={15} /></button>
+              <button type="button" aria-label="组件操作（点击展开菜单，按住拖动排序）" title="拖动排序，点击打开菜单"
+                onPointerDown={startBlockDrag}
+                onClick={() => { if (dragSuppressClickRef.current) return; setBlockHandle((p) => (p ? { ...p, menuOpen: !p.menuOpen } : null)); }}><GripVertical size={15} /></button>
               {blockHandle.menuOpen && (
                 <div className="tp-block-menu" role="menu">
                   <button type="button" onClick={() => runBlockOp((s, pos) => moveBlockByStep(s, pos, -1))}><ArrowUp size={14} />上移</button>

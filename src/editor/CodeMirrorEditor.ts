@@ -22,6 +22,7 @@ export interface CodeEditorHandle {
   getValue(): string;
   setValue(value: string): void;
   setLanguage(language: string): void;
+  setReadOnly(readOnly: boolean): void;
   focus(): void;
   format(): Promise<boolean>;
   undo(): boolean;
@@ -89,7 +90,9 @@ async function loadLanguage(language: string): Promise<Extension> {
 /** A standalone code editor, shared by document blocks and the flow source pane. */
 export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): CodeEditorHandle {
   const languageSlot = new Compartment();
+  const readOnlySlot = new Compartment();
   let language = options.language;
+  let readOnly = !!options.readOnly;
   let languageExtension: Extension = [];
   let languageRequest = 0;
   let revision = 0;
@@ -98,14 +101,16 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
   let syncing = false;
   let formatting = false;
   const setFormatting = (pending: boolean) => { formatting = pending; options.onFormatStateChange?.(pending); };
+  const readOnlyExt = (ro: boolean): Extension => (ro ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : []);
   const extensions: Extension[] = [
     languageSlot.of(languageExtension),
+    readOnlySlot.of(readOnlyExt(readOnly)),
     lineNumbers(), highlightActiveLineGutter(), drawSelection(), highlightActiveLine(),
     syntaxHighlighting(highlight),
     EditorView.contentAttributes.of({ 'aria-label': options.ariaLabel || '代码编辑器', spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' }),
     EditorView.editorAttributes.of({ class: 'typepro-code-editor' }),
     EditorView.domEventHandlers({ keydown(event) {
-      if (event.code !== 'KeyF' || !event.altKey || !event.shiftKey || event.metaKey || event.ctrlKey || event.isComposing) return false;
+      if (readOnly || event.code !== 'KeyF' || !event.altKey || !event.shiftKey || event.metaKey || event.ctrlKey || event.isComposing) return false;
       event.preventDefault(); void handle.format(); return true;
     } }),
     EditorView.updateListener.of(update => {
@@ -115,7 +120,6 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
     }),
   ];
   if (options.lineWrapping) extensions.push(EditorView.lineWrapping);
-  if (options.readOnly) extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false));
   if (options.placeholder) extensions.push(placeholderExtension(options.placeholder));
   const view = new EditorView({ parent: host, state: createCodeEditorState(options.value, extensions) });
   const scrollHandler = options.onScroll ? () => options.onScroll?.() : null;
@@ -146,6 +150,11 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
       language = value; formatRequest++;
       if (formatting) setFormatting(false);
       void updateLanguage();
+    },
+    setReadOnly(next) {
+      if (disposed || next === readOnly) return;
+      readOnly = next;
+      view.dispatch({ effects: readOnlySlot.reconfigure(readOnlyExt(next)) });
     },
     focus() { if (!disposed) view.focus(); },
     async format() {

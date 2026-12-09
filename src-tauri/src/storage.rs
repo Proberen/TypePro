@@ -95,13 +95,6 @@ pub struct VaultIndex {
 impl Default for VaultIndex { fn default() -> Self { Self { version: 1, notebooks: vec![], plugins: vec![], extensions: None } } }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SlimIndex {
-    version: u8, notebooks: Vec<NotebookIndex>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] plugins: Vec<Plugin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] extensions: Option<ExtensionState>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Manifest { format: String, version: u8, notebooks: Vec<NotebookIndex> }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -374,32 +367,23 @@ impl Storage {
     fn copy_assets(&self, notebook: &Notebook, root: &Path, locations: &Locations, require_all: bool) -> Result<()> {
         self.copy_asset_refs(&notebook_references(notebook)?, root, locations, require_all)
     }
-    fn write_notebooks_index(&self, notebooks: &[NotebookIndex]) -> Result<()> {
-        let slim = SlimIndex { version: 1, notebooks: notebooks.to_vec(), plugins: vec![], extensions: None };
-        atomic_write(&self.root.join("index.json"), &serde_json::to_vec(&slim).map_err(err)?)
-    }
-    fn write_plugins_file(&self, plugins: &[Plugin]) -> Result<()> { atomic_write(&self.root.join("plugins.json"), &serde_json::to_vec(plugins).map_err(err)?) }
-    fn write_extensions_file(&self, extensions: &Option<ExtensionState>) -> Result<()> {
-        let path = self.root.join("extensions.json");
-        match extensions {
-            Some(ext) => atomic_write(&path, &serde_json::to_vec(ext).map_err(err)?),
-            None => { if path.exists() { fs::remove_file(&path).map_err(err)?; } Ok(()) }
-        }
+    fn write_index(&self, index: &VaultIndex) -> Result<()> {
+        atomic_write(&self.root.join("index.json"), &serde_json::to_vec(index).map_err(err)?)
     }
     fn read_index(&self) -> Result<Option<VaultIndex>> {
         let path = self.root.join("index.json");
         if !path.exists() { return Ok(None); }
-        let raw: SlimIndex = serde_json::from_slice(&read_limited(&path, MAX_TOTAL as usize)?).map_err(|e| format!("笔记索引无法读取，原文件已保留：{e}"))?;
-        if raw.version != 1 { return Err("不支持的笔记版本".into()); }
+        let mut index: VaultIndex = serde_json::from_slice(&read_limited(&path, MAX_TOTAL as usize)?).map_err(|e| format!("笔记索引无法读取，原文件已保留：{e}"))?;
+        if index.version != 1 { return Err("不支持的笔记版本".into()); }
         let p_path = self.root.join("plugins.json");
-        let plugins = if p_path.exists() {
-            serde_json::from_slice(&read_limited(&p_path, MAX_TOTAL as usize)?).map_err(|e| format!("插件列表无法读取，原文件已保留：{e}"))?
-        } else { raw.plugins };
+        if index.plugins.is_empty() && p_path.exists() {
+            index.plugins = serde_json::from_slice(&read_limited(&p_path, MAX_TOTAL as usize)?).map_err(|e| format!("插件列表无法读取，原文件已保留：{e}"))?;
+        }
         let e_path = self.root.join("extensions.json");
-        let extensions = if e_path.exists() {
-            Some(serde_json::from_slice(&read_limited(&e_path, MAX_EXTENSIONS + 1024 * 1024)?).map_err(|e| format!("插件扩展数据无法读取，原文件已保留：{e}"))?)
-        } else { raw.extensions };
-        Ok(Some(VaultIndex { version: 1, notebooks: raw.notebooks, plugins, extensions }))
+        if index.extensions.is_none() && e_path.exists() {
+            index.extensions = Some(serde_json::from_slice(&read_limited(&e_path, MAX_EXTENSIONS + 1024 * 1024)?).map_err(|e| format!("插件扩展数据无法读取，原文件已保留：{e}"))?);
+        }
+        Ok(Some(index))
     }
     fn read_document_at(root: &Path, notebook: &str, doc: DocumentIndex) -> Result<Document> {
         valid_id(&doc.id)?;
@@ -417,12 +401,6 @@ impl Storage {
         let Some(index) = self.read_index()? else { return Ok(VaultIndex::default()) };
         validate_plugins(&index.plugins)?;
         if let Some(ext) = &index.extensions { validate_extensions(ext)?; }
-        if (!index.plugins.is_empty() && !self.root.join("plugins.json").exists())
-            || (index.extensions.is_some() && !self.root.join("extensions.json").exists()) {
-            let _ = self.write_plugins_file(&index.plugins);
-            let _ = self.write_extensions_file(&index.extensions);
-            let _ = self.write_notebooks_index(&index.notebooks);
-        }
         Ok(index)
     }
 
@@ -449,7 +427,7 @@ impl Storage {
         atomic_write(&checked_path(&root, Path::new(&document_path(notebook_id, document_id)))?, markdown.as_bytes())?;
         if doc.title != title || doc.updated_at != updated_at {
             doc.title = title; doc.updated_at = updated_at;
-            self.write_notebooks_index(&index.notebooks)?;
+            self.write_index(&index)?;
         }
         Ok(())
     }
@@ -464,13 +442,13 @@ impl Storage {
                     return Err("笔记本标识重复、名称过长或数量超限".into());
                 }
                 index.notebooks.push(NotebookIndex { id: nb_id, name, cover, documents: vec![] });
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
             }
             VaultOp::RenameNotebook { notebook_id, name } => {
                 valid_id(&notebook_id)?;
                 if name.len() > 1024 { return Err("笔记名称过长".into()); }
                 index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?.name = name;
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
             }
             VaultOp::SetCover { notebook_id, cover } => {
                 valid_id(&notebook_id)?;
@@ -481,14 +459,14 @@ impl Storage {
                     if root != self.root { self.copy_asset_refs(&BTreeSet::from([a]), &root, &locations, false)?; }
                 }
                 book.cover = cover;
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
             }
             VaultOp::DeleteNotebook { notebook_id } => {
                 valid_id(&notebook_id)?;
                 let before = index.notebooks.len();
                 index.notebooks.retain(|b| b.id != notebook_id);
                 if index.notebooks.len() == before { return Err("笔记本不存在".into()); }
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
                 if locations.notebooks.remove(&notebook_id).is_some() {
                     atomic_write(&self.root.join("locations.json"), &serde_json::to_vec_pretty(&locations).map_err(err)?)?;
                 }
@@ -506,7 +484,7 @@ impl Storage {
                 let book = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?;
                 atomic_write(&checked_path(&root, Path::new(&document_path(&notebook_id, &doc_id)))?, markdown.as_bytes())?;
                 book.documents.push(DocumentIndex { id: doc_id, title, updated_at });
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
             }
             VaultOp::MoveDocument { from_notebook_id, to_notebook_id, document_id } => {
                 valid_id(&from_notebook_id)?; valid_id(&to_notebook_id)?; valid_id(&document_id)?;
@@ -523,7 +501,7 @@ impl Storage {
                     if b.id == from_notebook_id { b.documents.retain(|d| d.id != document_id); }
                     if b.id == to_notebook_id { b.documents.push(doc_meta.clone()); }
                 }
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
                 if from_root == self.root && !from_root.join("notebooks").join(&from_notebook_id).join(".typepro-preserved").exists() {
                     let _ = fs::remove_file(from_root.join(document_path(&from_notebook_id, &document_id)));
                 }
@@ -534,7 +512,7 @@ impl Storage {
                 let before = book.documents.len();
                 book.documents.retain(|d| d.id != document_id);
                 if book.documents.len() == before { return Err("文档不存在".into()); }
-                self.write_notebooks_index(&index.notebooks)?;
+                self.write_index(&index)?;
                 if !locations.notebooks.contains_key(&notebook_id) && !self.root.join("notebooks").join(&notebook_id).join(".typepro-preserved").exists() {
                     let _ = fs::remove_file(self.root.join(document_path(&notebook_id, &document_id)));
                 }
@@ -542,13 +520,13 @@ impl Storage {
             VaultOp::SavePlugins { plugins, extensions } => {
                 validate_plugins(&plugins)?;
                 if let Some(ext) = &extensions { validate_extensions(ext)?; }
-                self.write_plugins_file(&plugins)?; self.write_extensions_file(&extensions)?;
-                if !self.root.join("index.json").exists() { self.write_notebooks_index(&index.notebooks)?; }
                 index.plugins = plugins; index.extensions = extensions;
+                self.write_index(&index)?;
             }
             VaultOp::SaveExtensions { extensions } => {
                 if let Some(ext) = &extensions { validate_extensions(ext)?; }
-                self.write_extensions_file(&extensions)?; index.extensions = extensions;
+                index.extensions = extensions;
+                self.write_index(&index)?;
             }
             VaultOp::PutExtensionEntry { entry } => self.upsert_extension_entry(&mut index, entry)?,
             VaultOp::RemoveExtensionEntry { plugin_id, key, updated_at, device_id } =>
@@ -562,11 +540,9 @@ impl Storage {
         let mut ext = index.extensions.take().unwrap_or_default();
         if let Some(slot) = ext.entries.iter_mut().find(|e| e.plugin_id == entry.plugin_id && e.key == entry.key) { *slot = entry; }
         else { if ext.entries.len() >= 20000 { return Err("插件数据超过同步容量限制".into()); } ext.entries.push(entry); }
-        let encoded = serde_json::to_vec(&ext).map_err(err)?;
-        if encoded.len() > MAX_EXTENSIONS { return Err("插件数据超过同步容量限制".into()); }
-        atomic_write(&self.root.join("extensions.json"), &encoded)?;
+        if serde_json::to_vec(&ext).map_err(err)?.len() > MAX_EXTENSIONS { return Err("插件数据超过同步容量限制".into()); }
         index.extensions = Some(ext);
-        Ok(())
+        self.write_index(index)
     }
 
     pub fn search_documents(&self, query: &str, limit: usize, offset: usize) -> Result<SearchResult> {
@@ -761,9 +737,12 @@ impl Storage {
                 }
             }
         }
-        self.write_plugins_file(&workspace.plugins)?;
-        self.write_extensions_file(&workspace.extensions)?;
-        self.write_notebooks_index(&index_of(workspace))?;
+        self.write_index(&VaultIndex {
+            version: 1,
+            notebooks: index_of(workspace),
+            plugins: workspace.plugins.clone(),
+            extensions: workspace.extensions.clone(),
+        })?;
         Ok(())
     }
     pub fn needs_recovery(&self) -> bool {
@@ -1906,7 +1885,7 @@ mod tests {
         assert!(s.load().is_err());
         assert!(s.save(&Workspace::default()).is_err());
         assert!(!s.root.join("pending.json").exists());
-        let index: SlimIndex =
+        let index: VaultIndex =
             serde_json::from_slice(&fs::read(s.root.join("index.json")).unwrap()).unwrap();
         assert_eq!(index.notebooks.len(), 1);
     }
@@ -2203,5 +2182,64 @@ mod tests {
         );
         assert_eq!(storage.read_document(&nb_id, &doc_id).unwrap().markdown, "# Updated\n\nFast!");
         assert!(save_ms < 200.0, "O(1) save took too long: {save_ms:.2}ms");
+    }
+
+    #[test]
+    fn index_json_remains_1_8_8_compatible_across_o1_operations() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Legacy188Index {
+            version: u8,
+            notebooks: Vec<NotebookIndex>,
+            plugins: Vec<Plugin>,
+            #[serde(default)]
+            extensions: Option<ExtensionState>,
+        }
+
+        let (_dir, s) = store();
+        let nb = id();
+        let doc = id();
+        s.mutate_vault(VaultOp::CreateNotebook { id: nb.clone(), name: "Compat".into(), cover: None }).unwrap();
+        s.mutate_vault(VaultOp::CreateDocument {
+            notebook_id: nb.clone(), id: doc.clone(), title: "Note".into(),
+            markdown: "# Note".into(), updated_at: "2026-12-09T00:00:00Z".into(),
+        }).unwrap();
+        // Empty plugins must STILL serialize `"plugins":[]` for 1.8.8!
+        let parsed_empty: Legacy188Index = serde_json::from_slice(&fs::read(s.root.join("index.json")).unwrap()).unwrap();
+        assert_eq!(parsed_empty.version, 1);
+        assert_eq!(parsed_empty.notebooks.len(), 1);
+        assert!(parsed_empty.plugins.is_empty());
+
+        // Save plugins + extension entry + save_document: 1.8.8 must still read everything directly from index.json
+        let plugin = Plugin {
+            manifest: PluginManifest {
+                id: "notebook.daily-checkin".into(), name: "每日打卡".into(), version: "1.1.0".into(),
+                description: Some("test".into()), api_version: 3, permissions: vec!["storage".into()],
+                network_origins: vec![],
+            },
+            code: "".into(),
+            files: BTreeMap::from([("main.js".into(), "export default {}".into())]),
+            enabled: true, market: None,
+        };
+        s.mutate_vault(VaultOp::SavePlugins { plugins: vec![plugin], extensions: None }).unwrap();
+        s.mutate_vault(VaultOp::PutExtensionEntry {
+            entry: ExtensionEntry {
+                plugin_id: "notebook.daily-checkin".into(), key: "k".into(),
+                value: serde_json::json!({"ok": true}), updated_at: "2026-12-09T00:00:01Z".into(),
+                device_id: id(), deleted: None,
+            },
+        }).unwrap();
+        s.save_document(&nb, &doc, "Note 2".into(), "# Note 2".into(), "2026-12-09T00:00:02Z".into()).unwrap();
+
+        let bytes_before = fs::read(s.root.join("index.json")).unwrap();
+        let legacy: Legacy188Index = serde_json::from_slice(&bytes_before).unwrap();
+        assert_eq!(legacy.plugins.len(), 1);
+        assert_eq!(legacy.extensions.as_ref().unwrap().entries.len(), 1);
+        assert_eq!(legacy.notebooks[0].documents[0].title, "Note 2");
+
+        // load_vault_index must be a pure read and never mutate index.json
+        let loaded = s.load_vault_index().unwrap();
+        assert_eq!(loaded.plugins.len(), 1);
+        assert_eq!(fs::read(s.root.join("index.json")).unwrap(), bytes_before);
     }
 }

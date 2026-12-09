@@ -3,6 +3,7 @@ import type { EditorView, NodeView } from 'prosemirror-view';
 import { renderFlowPreview, cancelFlowPreview } from '../flow/preview';
 import { mountCodeEditor, type CodeEditorHandle } from './CodeMirrorEditor';
 import { loadFolds, saveFolds } from './folding';
+import { extractHeadings } from './markdown';
 
 const CODE_LANGUAGES: [string, string][] = [
   ['typescript', 'TypeScript'], ['javascript', 'JavaScript'], ['python', 'Python'], ['java', 'Java'],
@@ -44,7 +45,7 @@ export function sanitizeHtmlFragment(raw: string): DocumentFragment {
     }
   }
   const frag = document.createDocumentFragment();
-  while (root.firstChild) frag.append(document.importNode(root.firstChild, true));
+  for (const child of Array.from(root.childNodes)) frag.append(document.importNode(child, true));
   return frag;
 }
 
@@ -54,6 +55,9 @@ export interface NodeViewContext {
   resolveAssetUrl: (src: string) => string | Promise<string>;
   onOpenFlow: (source: string, commit: (next: string) => void) => void;
   onError?: (msg: string) => void;
+  onEditableChange?: (cb: (editable: boolean) => void) => () => void;
+  onDocChange?: (cb: (doc: PMNode) => void) => () => void;
+  scrollToHeading?: (index: number) => void;
 }
 
 const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => {
@@ -109,14 +113,14 @@ function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => numbe
   const setLines = (t: string) => { lineCount.textContent = `${t.replace(/\n$/, '').split('\n').length} 行`; };
   setLines(current.textContent);
 
+  const fmtBtn = iconBtn('格式化代码 · ⌥ ⇧ F', SVG_FMT, () => void cm?.format());
   const copyBtn = iconBtn('复制代码', SVG_COPY, () => {
     void navigator.clipboard?.writeText(current.textContent).then(() => {
       copyBtn.classList.add('is-copied'); setTimeout(() => copyBtn.classList.remove('is-copied'), 1200);
     });
   });
-  header.append(foldBtn, select, lineCount);
-  if (view.editable) header.append(iconBtn('格式化代码 · ⌥ ⇧ F', SVG_FMT, () => void cm?.format()));
-  header.append(copyBtn);
+  fmtBtn.hidden = !view.editable;
+  header.append(foldBtn, select, lineCount, fmtBtn, copyBtn);
 
   const host = el('div', 'note-code-content');
   dom.append(header, host);
@@ -135,6 +139,12 @@ function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => numbe
       } finally { syncing = false; }
     },
   });
+  const syncEditable = (editable: boolean) => {
+    select.disabled = !editable;
+    fmtBtn.hidden = !editable;
+    cm?.setReadOnly(!editable);
+  };
+  const offEditable = ctx.onEditableChange?.(syncEditable);
 
   return {
     dom, stopEvent: () => true, ignoreMutation: () => true,
@@ -146,12 +156,12 @@ function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => numbe
         if (![...select.options].some((o) => o.value === nextLang)) addLang(nextLang, nextLang);
         select.value = nextLang; cm?.setLanguage(nextLang);
       }
-      select.disabled = !view.editable;
+      syncEditable(view.editable);
       if (!syncing && cm && cm.getValue() !== next.textContent) { syncing = true; cm.setValue(next.textContent); syncing = false; }
       setLines(next.textContent);
       return true;
     },
-    destroy() { cm?.destroy(); cm = null; },
+    destroy() { offEditable?.(); cm?.destroy(); cm = null; },
   };
 }
 
@@ -159,17 +169,18 @@ function createFlowBlockView(node: PMNode, view: EditorView, getPos: () => numbe
   let current = node;
   const dom = el('div', 'note-flow-block'); dom.dataset.tpBlock = 'flow_block';
   const header = el('div', 'note-codehead'); header.append(el('span', undefined, '流程图'));
-  if (view.editable) {
-    const btn = el('button', undefined, '编辑'); btn.type = 'button';
-    btn.addEventListener('click', (e) => {
-      e.preventDefault(); e.stopPropagation();
-      ctx.onOpenFlow(current.attrs.content || '', (src) => {
-        const pos = getPos();
-        if (pos !== undefined) view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { content: src }));
-      });
+  const editBtn = el('button', undefined, '编辑'); editBtn.type = 'button';
+  editBtn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    if (!view.editable) return;
+    ctx.onOpenFlow(current.attrs.content || '', (src) => {
+      const pos = getPos();
+      if (pos !== undefined) view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { content: src }));
     });
-    header.append(btn);
-  }
+  });
+  editBtn.hidden = !view.editable;
+  header.append(editBtn);
+  const offEditable = ctx.onEditableChange?.((editable) => { editBtn.hidden = !editable; });
   const preview = el('div', 'note-diagram');
   dom.append(header, preview);
   void renderFlowPreview(preview, current.attrs.content || '');
@@ -178,16 +189,17 @@ function createFlowBlockView(node: PMNode, view: EditorView, getPos: () => numbe
     stopEvent: (e) => e.target instanceof HTMLElement && !!e.target.closest('button'),
     update(next) {
       if (next.type !== current.type) return false;
+      editBtn.hidden = !view.editable;
       if (next.attrs.content !== current.attrs.content) { current = next; void renderFlowPreview(preview, current.attrs.content || ''); }
       return true;
     },
-    destroy() { cancelFlowPreview(preview); },
+    destroy() { offEditable?.(); cancelFlowPreview(preview); },
   };
 }
 
 /** Shared preview <-> source editor NodeView for Math (block/inline) and HTML blocks. */
 function createSourceBlockView(
-  node: PMNode, view: EditorView, getPos: () => number | undefined,
+  node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext,
   opts: { tag: 'div' | 'span'; cls: string; blockType?: string; multiline: boolean; clickToEdit?: boolean; render: (dom: HTMLElement, content: string, openEditor: () => void) => void },
 ): NodeView {
   let current = node, editing = false;
@@ -219,16 +231,18 @@ function createSourceBlockView(
   };
 
   if (opts.clickToEdit) dom.addEventListener('click', (e) => { if (view.editable && !editing) { e.stopPropagation(); openEditor(); } });
+  const offEditable = ctx.onEditableChange?.(() => { showPreview(); });
   showPreview();
   return {
     dom, ignoreMutation: () => true,
     stopEvent: (e) => editing || (e.target instanceof HTMLElement && !!e.target.closest('button')),
     update(next) { if (next.type !== current.type) return false; current = next; if (!editing) showPreview(); return true; },
+    destroy() { offEditable?.(); },
   };
 }
 
-const createMathView = (node: PMNode, view: EditorView, getPos: () => number | undefined, displayMode: boolean) =>
-  createSourceBlockView(node, view, getPos, {
+const createMathView = (node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext, displayMode: boolean) =>
+  createSourceBlockView(node, view, getPos, ctx, {
     tag: displayMode ? 'div' : 'span', cls: displayMode ? 'tp-math-block' : 'tp-math-inline',
     blockType: displayMode ? 'math_block' : undefined, multiline: displayMode, clickToEdit: true,
     render(dom, raw) {
@@ -241,8 +255,8 @@ const createMathView = (node: PMNode, view: EditorView, getPos: () => number | u
     },
   });
 
-const createHtmlBlockView = (node: PMNode, view: EditorView, getPos: () => number | undefined) =>
-  createSourceBlockView(node, view, getPos, {
+const createHtmlBlockView = (node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext) =>
+  createSourceBlockView(node, view, getPos, ctx, {
     tag: 'div', cls: 'tp-html-block', blockType: 'html_block', multiline: true,
     render(dom, raw, openEditor) {
       const preview = el('div', 'tp-html-preview');
@@ -256,6 +270,45 @@ const createHtmlBlockView = (node: PMNode, view: EditorView, getPos: () => numbe
       dom.append(preview);
     },
   });
+
+function createTocView(_node: PMNode, view: EditorView, ctx: NodeViewContext): NodeView {
+  const dom = el('nav', 'tp-toc');
+  dom.setAttribute('aria-label', '文档目录');
+  dom.dataset.tpBlock = 'toc';
+  let lastKey = '';
+
+  const render = (doc: PMNode) => {
+    const headings = extractHeadings(doc);
+    const key = headings.map((h) => `${h.level}:${h.text}`).join('\n');
+    if (key === lastKey && dom.childNodes.length) return;
+    lastKey = key;
+    const title = el('div', 'tp-toc-title', '目录');
+    if (!headings.length) {
+      dom.replaceChildren(title, el('div', 'tp-toc-empty', '暂无标题'));
+      return;
+    }
+    const minLevel = Math.min(...headings.map((h) => h.level));
+    const list = el('ul', 'tp-toc-list');
+    headings.forEach((h, idx) => {
+      const li = el('li', 'tp-toc-item');
+      li.style.paddingLeft = `${Math.max(0, h.level - minLevel) * 14}px`;
+      const btn = el('button', 'tp-toc-link', h.text);
+      btn.type = 'button';
+      btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); ctx.scrollToHeading?.(idx); });
+      li.append(btn);
+      list.append(li);
+    });
+    dom.replaceChildren(title, list);
+  };
+
+  render(view.state.doc);
+  const offDoc = ctx.onDocChange?.(render);
+  return {
+    dom, ignoreMutation: () => true, stopEvent: () => true,
+    update(next) { if (next.type.name !== 'toc') return false; render(view.state.doc); return true; },
+    destroy() { offDoc?.(); },
+  };
+}
 
 function createImageView(node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext): NodeView {
   let current = node;
@@ -274,35 +327,38 @@ function createImageView(node: PMNode, view: EditorView, getPos: () => number | 
     } else img.src = src;
   };
 
-  if (view.editable) {
-    for (const corner of ['nw', 'ne', 'sw', 'se'] as const) {
-      const h = el('span', `tp-img-handle tp-img-handle-${corner}`);
-      h.addEventListener('pointerdown', (e) => {
-        if (!view.editable) return;
-        e.preventDefault(); e.stopPropagation();
-        const startX = e.clientX, startW = img.getBoundingClientRect().width || Number(current.attrs.width) || 320;
-        const maxW = dom.parentElement?.clientWidth || 760, dir = corner.endsWith('e') ? 1 : -1;
-        let nextW = Math.round(startW);
-        const onMove = (ev: PointerEvent) => { nextW = Math.max(48, Math.min(maxW, Math.round(startW + (ev.clientX - startX) * dir))); img.style.width = `${nextW}px`; };
-        const onUp = () => {
-          window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp);
-          const pos = getPos();
-          if (pos !== undefined && nextW !== current.attrs.width) view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, width: nextW }));
-        };
-        window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onUp);
-      });
-      dom.append(h);
-    }
+  const handles: HTMLSpanElement[] = [];
+  for (const corner of ['nw', 'ne', 'sw', 'se'] as const) {
+    const h = el('span', `tp-img-handle tp-img-handle-${corner}`);
+    h.hidden = !view.editable;
+    h.addEventListener('pointerdown', (e) => {
+      if (!view.editable) return;
+      e.preventDefault(); e.stopPropagation();
+      const startX = e.clientX, startW = img.getBoundingClientRect().width || Number(current.attrs.width) || 320;
+      const maxW = dom.parentElement?.clientWidth || 760, dir = corner.endsWith('e') ? 1 : -1;
+      let nextW = Math.round(startW);
+      const onMove = (ev: PointerEvent) => { nextW = Math.max(48, Math.min(maxW, Math.round(startW + (ev.clientX - startX) * dir))); img.style.width = `${nextW}px`; };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp);
+        const pos = getPos();
+        if (pos !== undefined && nextW !== current.attrs.width) view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, width: nextW }));
+      };
+      window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onUp);
+    });
+    handles.push(h);
+    dom.append(h);
   }
+  const offEditable = ctx.onEditableChange?.((editable) => { handles.forEach((h) => { h.hidden = !editable; }); });
   apply(current);
   return {
     dom, ignoreMutation: () => true,
     stopEvent: (e) => e.target instanceof HTMLElement && e.target.classList.contains('tp-img-handle'),
-    update(next) { if (next.type !== current.type) return false; current = next; apply(next); return true; },
+    update(next) { if (next.type !== current.type) return false; current = next; handles.forEach((h) => { h.hidden = !view.editable; }); apply(next); return true; },
+    destroy() { offEditable?.(); },
   };
 }
 
-function createListItemView(node: PMNode, view: EditorView, getPos: () => number | undefined): NodeView {
+function createListItemView(node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext): NodeView {
   let current = node, checkbox: HTMLInputElement | null = null;
   const dom = el('li'), contentDOM = el('div', 'tp-li-body');
   const sync = (n: PMNode) => {
@@ -323,10 +379,12 @@ function createListItemView(node: PMNode, view: EditorView, getPos: () => number
       checkbox.checked = !!n.attrs.checked; checkbox.disabled = !view.editable;
     } else { dom.className = ''; checkbox?.remove(); checkbox = null; }
   };
+  const offEditable = ctx.onEditableChange?.((editable) => { if (checkbox) checkbox.disabled = !editable; });
   dom.append(contentDOM); sync(current);
   return {
     dom, contentDOM,
     update(next) { if (next.type !== current.type) return false; current = next; sync(next); return true; },
+    destroy() { offEditable?.(); },
   };
 }
 
@@ -334,10 +392,11 @@ export function buildNodeViews(ctx: NodeViewContext) {
   return {
     code_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createCodeBlockView(n, v, g, ctx),
     flow_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createFlowBlockView(n, v, g, ctx),
-    math_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createMathView(n, v, g, true),
-    math_inline: (n: PMNode, v: EditorView, g: () => number | undefined) => createMathView(n, v, g, false),
-    html_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createHtmlBlockView(n, v, g),
+    math_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createMathView(n, v, g, ctx, true),
+    math_inline: (n: PMNode, v: EditorView, g: () => number | undefined) => createMathView(n, v, g, ctx, false),
+    html_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createHtmlBlockView(n, v, g, ctx),
+    toc: (n: PMNode, v: EditorView) => createTocView(n, v, ctx),
     image: (n: PMNode, v: EditorView, g: () => number | undefined) => createImageView(n, v, g, ctx),
-    list_item: (n: PMNode, v: EditorView, g: () => number | undefined) => createListItemView(n, v, g),
+    list_item: (n: PMNode, v: EditorView, g: () => number | undefined) => createListItemView(n, v, g, ctx),
   };
 }

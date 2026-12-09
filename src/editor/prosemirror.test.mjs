@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import { EditorState, TextSelection } from 'prosemirror-state';
 import { history, redo, undo } from 'prosemirror-history';
@@ -12,6 +13,7 @@ import {
   listBackspaceCommand,
   listEnterCommand,
   moveBlockByStep,
+  moveBlockToIndex,
   outdentCommand,
 } from './plugins.ts';
 import { tableEditing } from 'prosemirror-tables';
@@ -336,4 +338,60 @@ test('exhaustive command stability: every editor command executes cleanly and su
   assert.equal(executeEditorCommand(tv, 'table-col-del'), true);
   assert.equal(executeEditorCommand(tv, 'table-del'), true);
   assert.equal(inspectToolbarState(tv.state).inTable, false);
+});
+
+test('QA regressions: body-cell table align, plain alpha list, block drag moveBlockToIndex, HTML/CSS guards', () => {
+  // P1-02: Aligning a BODY cell (not header) must propagate to column & serialize into Markdown
+  const tableMd = '| A | B |\n| --- | --- |\n| 1 | QA_CELL_B |\n';
+  let tState = EditorState.create({ doc: parseMarkdown(tableMd), plugins: [history(), tableEditing()] });
+  let bodyCellPos = 0;
+  tState.doc.descendants((node, pos) => {
+    if (node.type.name === 'table_cell' && node.textContent === 'QA_CELL_B') bodyCellPos = pos + 1;
+  });
+  assert.ok(bodyCellPos > 0);
+  tState = tState.apply(tState.tr.setSelection(TextSelection.create(tState.doc, bodyCellPos)));
+  const tv = { get state() { return tState; }, dispatch(tr) { tState = tState.apply(tr); } };
+  assert.equal(executeEditorCommand(tv, 'table-align-center'), true);
+  const alignedMd = serializeMarkdown(tv.state.doc);
+  assert.match(alignedMd, /\| --- \| :---: \|/);
+  const reparsed = parseMarkdown(alignedMd);
+  assert.equal(reparsed.child(0).child(0).child(1).attrs.align, 'center');
+  assert.equal(reparsed.child(0).child(1).child(1).attrs.align, 'center');
+
+  // P2-01: Plain-text adjacent `a. ` / `b. ` lines parse as alpha ordered_list
+  const alphaDoc = parseMarkdown('a. alpha\nb. bravo\n');
+  assert.equal(alphaDoc.child(0).type.name, 'ordered_list');
+  assert.equal(alphaDoc.child(0).attrs.listType, 'alpha');
+  assert.equal(alphaDoc.child(0).childCount, 2);
+  assert.equal(alphaDoc.child(0).child(0).textContent, 'alpha');
+  assert.equal(alphaDoc.child(0).child(1).textContent, 'bravo');
+  const alphaOut = serializeMarkdown(alphaDoc);
+  assert.match(alphaOut, /<ol type="a">/);
+  assert.equal(serializeMarkdown(parseMarkdown(alphaOut)), alphaOut);
+
+  // P1-04: moveBlockToIndex drags arbitrary block to target index & undoes in 1 atomic step
+  let dState = makeState('# One\n\nTwo\n\nThree\n');
+  const firstSize = dState.doc.child(0).nodeSize;
+  const secondSize = dState.doc.child(1).nodeSize;
+  const movedDown = moveBlockToIndex(dState, 0, 3);
+  assert.ok(movedDown);
+  dState = dState.apply(movedDown);
+  assert.equal(dState.doc.child(0).textContent, 'Two');
+  assert.equal(dState.doc.child(1).textContent, 'Three');
+  assert.equal(dState.doc.child(2).textContent, 'One');
+  assert.equal(undo(dState, (tr) => { dState = dState.apply(tr); }), true);
+  assert.equal(dState.doc.child(0).textContent, 'One');
+  // Move last block to top
+  const movedUp = moveBlockToIndex(dState, firstSize + secondSize, 0);
+  assert.ok(movedUp);
+  dState = dState.apply(movedUp);
+  assert.equal(dState.doc.child(0).textContent, 'Three');
+
+  // P0-02 & U-01 static regression guards
+  const nvSrc = fs.readFileSync(new URL('./nodeviews.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(nvSrc, /while\s*\(\s*root\.firstChild\s*\)/, 'sanitizeHtmlFragment must not infinite-loop');
+  assert.match(nvSrc, /createTocView/, 'TOC NodeView must be registered');
+  const cssSrc = fs.readFileSync(new URL('./editor.css', import.meta.url), 'utf8');
+  assert.match(cssSrc, /\.note-find-bar\b/, 'FindBar styles must match .note-find-bar');
+  assert.match(cssSrc, /\.tp-toc-list\b/, 'TOC styles must be defined');
 });

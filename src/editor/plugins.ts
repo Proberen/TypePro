@@ -7,7 +7,7 @@ import { keymap } from 'prosemirror-keymap';
 import type { MarkType, Node as PMNode } from 'prosemirror-model';
 import { liftListItem, sinkListItem, splitListItem, wrapInList } from 'prosemirror-schema-list';
 import { NodeSelection, Plugin, PluginKey, TextSelection, type Command, type EditorState, type Transaction } from 'prosemirror-state';
-import { addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable, goToNextCell, isInTable, setCellAttr, tableEditing } from 'prosemirror-tables';
+import { CellSelection, TableMap, addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables';
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 import { parseMarkdown } from './markdown.ts';
 import { MAX_INDENT, REORDERABLE_BLOCKS, clampIndent, editorSchema as S, parseInlineStyle, sanitizeTextStyle, tableMarkdown } from './schema.ts';
@@ -184,6 +184,59 @@ export function moveBlockByStep(state: EditorState, pos: number, direction: -1 |
   return state.tr.replaceWith(offset, offset + node.nodeSize + sibling.nodeSize, direction === -1 ? [node, sibling] : [sibling, node]);
 }
 
+export function moveBlockToIndex(state: EditorState, pos: number, toIndex: number): Transaction | null {
+  const doc = state.doc;
+  const $pos = doc.resolve(pos);
+  if ($pos.depth !== 0) return null;
+  const fromIdx = $pos.index();
+  const clamped = Math.max(0, Math.min(doc.childCount, toIndex));
+  if (clamped === fromIdx || clamped === fromIdx + 1) return null;
+  const node = doc.child(fromIdx);
+  let targetOffset = 0;
+  for (let i = 0; i < clamped; i++) targetOffset += doc.child(i).nodeSize;
+  const tr = state.tr.delete(pos, pos + node.nodeSize);
+  const mappedTarget = tr.mapping.map(targetOffset);
+  return closeHistory(tr.insert(mappedTarget, node));
+}
+
+export function setTableColumnAlign(align: 'left' | 'center' | 'right'): Command {
+  return (state, dispatch) => {
+    const tableInfo = findAncestor(state, 'table');
+    if (!tableInfo) return false;
+    const map = TableMap.get(tableInfo.node);
+    const tableStart = tableInfo.pos + 1;
+    const cols = new Set<number>();
+    if (state.selection instanceof CellSelection) {
+      state.selection.forEachCell((_cell, cellPos) => {
+        const rect = map.findCell(cellPos - tableStart);
+        for (let c = rect.left; c < rect.right; c++) cols.add(c);
+      });
+    } else {
+      const cell = findAncestor(state, 'table_cell') || findAncestor(state, 'table_header');
+      if (!cell) return false;
+      const rect = map.findCell(cell.pos - tableStart);
+      for (let c = rect.left; c < rect.right; c++) cols.add(c);
+    }
+    if (!cols.size) return false;
+    if (dispatch) {
+      const seen = new Set<number>();
+      const tr = state.tr;
+      for (let r = 0; r < map.height; r++) {
+        for (const c of cols) {
+          const relPos = map.map[r * map.width + c];
+          if (seen.has(relPos)) continue;
+          seen.add(relPos);
+          const absPos = tableStart + relPos;
+          const cellNode = state.doc.nodeAt(absPos);
+          if (cellNode) tr.setNodeMarkup(absPos, undefined, { ...cellNode.attrs, align });
+        }
+      }
+      dispatch(tr);
+    }
+    return true;
+  };
+}
+
 export function deleteBlockAt(state: EditorState, pos: number): Transaction | null {
   const node = state.doc.nodeAt(pos);
   if (!node) return null;
@@ -215,8 +268,8 @@ const SIMPLE_COMMANDS: Record<string, Command> = {
   quote: wrapIn(S.nodes.blockquote), indent: indentCommand, outdent: outdentCommand,
   'table-row-before': addRowBefore, 'table-row-after': addRowAfter, 'table-row-del': deleteRow,
   'table-col-before': addColumnBefore, 'table-col-after': addColumnAfter, 'table-col-del': deleteColumn,
-  'table-del': deleteTable, 'table-align-left': setCellAttr('align', 'left'),
-  'table-align-center': setCellAttr('align', 'center'), 'table-align-right': setCellAttr('align', 'right'),
+  'table-del': deleteTable, 'table-align-left': setTableColumnAlign('left'),
+  'table-align-center': setTableColumnAlign('center'), 'table-align-right': setTableColumnAlign('right'),
 };
 
 const NODE_INSERTS: Record<string, () => PMNode> = {
