@@ -1,5 +1,5 @@
 import MarkdownIt from 'markdown-it';
-import { Fragment, Mark, type Node as PMNode } from 'prosemirror-model';
+import { Fragment, Mark, Slice, type Node as PMNode, type ResolvedPos } from 'prosemirror-model';
 import { safeCodeFence } from './code-editor-state.ts';
 import { CALLOUT_TYPES, INDENT_STEP_PX, clampIndent, editorSchema as S, parseInlineStyle, sanitizeLinkHref, styleToCSS } from './schema.ts';
 
@@ -99,17 +99,29 @@ function popMark(stack: Mark[], name: string) {
   for (let i = stack.length - 1; i >= 0; i--) if (stack[i].type.name === name) { stack.splice(i, 1); return; }
 }
 
-const INLINE_HTML_MARKS: Record<string, [string, boolean]> = {
-  '<mark>': ['mark', true], '</mark>': ['mark', false], '<sub>': ['sub', true], '</sub>': ['sub', false], '<sup>': ['sup', true], '</sup>': ['sup', false],
+const INLINE_HTML_MARK_NAMES: Record<string, string> = {
+  strong: 'strong', b: 'strong', em: 'em', i: 'em', s: 'strike', del: 'strike', strike: 'strike',
+  code: 'code', mark: 'mark', sub: 'sub', sup: 'sup',
 };
+
+function resolveMarks(stack: readonly Mark[]): readonly Mark[] {
+  if (!stack.length) return Mark.none;
+  if (stack.some((m) => m.type === S.marks.code)) return [S.marks.code.create()];
+  let marks: readonly Mark[] = Mark.none;
+  for (const m of stack) marks = m.addToSet(marks);
+  return marks;
+}
 
 function convertInlineTokens(tokens: Token[] | null): PMNode[] {
   if (!tokens?.length) return [];
-  const out: PMNode[] = [], stack: Mark[] = [];
+  const out: PMNode[] = [], stack: Mark[] = [], spanStack: boolean[] = [];
   for (const t of tokens) {
-    if (t.type === 'text') parseInlineText(t.content, stack.slice(), out);
-    else if (t.type === 'code_inline' && t.content) out.push(S.text(t.content, S.marks.code.create().addToSet(stack)));
-    else if (t.type === 'softbreak') out.push(S.text('\n', stack.slice()));
+    if (t.type === 'text') {
+      const marks = resolveMarks(stack);
+      if (marks.some((m) => m.type === S.marks.code)) { if (t.content) out.push(S.text(t.content, marks)); }
+      else parseInlineText(t.content, marks, out);
+    } else if (t.type === 'code_inline' && t.content) out.push(S.text(t.content, S.marks.code.create().addToSet(resolveMarks(stack))));
+    else if (t.type === 'softbreak') out.push(S.text('\n', resolveMarks(stack)));
     else if (t.type === 'hardbreak') out.push(S.nodes.hard_break.create());
     else if (t.type === 'strong_open') stack.push(S.marks.strong.create());
     else if (t.type === 'strong_close') popMark(stack, 'strong');
@@ -126,16 +138,24 @@ function convertInlineTokens(tokens: Token[] | null): PMNode[] {
       out.push(S.nodes.image.create({ src: String(t.attrGet('src') || ''), alt, title: t.attrGet('title') || null, width: null }));
     } else if (t.type === 'html_inline') {
       const raw = t.content.trim(), lower = raw.toLowerCase();
+      const markTag = raw.match(/^<(\/?)(strong|b|em|i|s|del|strike|code|mark|sub|sup)(?:\s[^>]*)?>$/i);
       if (/^<br\s*\/?>$/.test(lower)) out.push(S.nodes.hard_break.create());
       else if (lower.startsWith('<img')) { const img = parseImgTag(raw); if (img) out.push(img); }
-      else if (lower.startsWith('<span')) {
+      else if (/^<a\b/i.test(raw)) {
+        const href = sanitizeLinkHref(attr(raw, 'href') || '');
+        if (href) stack.push(S.marks.link.create({ href, title: attr(raw, 'title') || null }));
+      } else if (/^<\/a\s*>$/i.test(raw)) popMark(stack, 'link');
+      else if (/^<span\b/i.test(raw)) {
         const style = parseInlineStyle(attr(raw, 'style') || '');
-        if (style.color || style.fontFamily) stack.push(S.marks.textStyle.create(style));
-      } else if (lower === '</span>') popMark(stack, 'textStyle');
-      else if (INLINE_HTML_MARKS[lower]) {
-        const [name, open] = INLINE_HTML_MARKS[lower];
-        if (open) stack.push(S.marks[name].create()); else popMark(stack, name);
-      } else if (raw) out.push(S.text(raw, stack.slice()));
+        const hasStyle = Boolean(style.color || style.fontFamily);
+        spanStack.push(hasStyle);
+        if (hasStyle) stack.push(S.marks.textStyle.create(style));
+      } else if (/^<\/span\s*>$/i.test(raw)) {
+        if (spanStack.pop()) popMark(stack, 'textStyle');
+      } else if (markTag) {
+        const name = INLINE_HTML_MARK_NAMES[markTag[2].toLowerCase()];
+        if (markTag[1]) popMark(stack, name); else stack.push(S.marks[name].create());
+      } else if (raw) out.push(S.text(raw, resolveMarks(stack)));
     }
   }
   return out;
@@ -180,8 +200,12 @@ function parseNestedHtmlList(src: string, pos = 0): { node: PMNode; next: number
       const taskM = chunk.match(/^<input\b[^>]*type=["']checkbox["'][^>]*>\s*/i);
       let body = chunk;
       if (taskM) { checked = /\bchecked\b/i.test(taskM[0]); body = chunk.slice(taskM[0].length); }
-      const pWrap = body.match(/^<p\b[^>]*>([\s\S]*?)<\/p>$/i);
-      blocks.push(S.nodes.paragraph.create(null, parseInlineMd(pWrap ? pWrap[1] : body)));
+      const pParts = [...body.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)];
+      if (pParts.length && body.replace(/<p\b[^>]*>[\s\S]*?<\/p>/gi, '').trim() === '') {
+        for (const p of pParts) blocks.push(S.nodes.paragraph.create(null, parseInlineMd(p[1])));
+      } else {
+        blocks.push(S.nodes.paragraph.create(null, parseInlineMd(body)));
+      }
     };
 
     while (pos < src.length) {
@@ -490,6 +514,14 @@ function serializeBlock(node: PMNode, prefix: string): string {
     }
     case 'bullet_list':
     case 'ordered_list': return listRequiresHtml(node) ? serializeListAsHtml(node) : serializeListMarkdown(node, prefix);
+    case 'list_item': return serializeListMarkdown(S.nodes.bullet_list.create(null, [node]), prefix);
+    case 'table_row': {
+      const cells: string[] = [];
+      node.forEach((cell) => cells.push(serializeInline(cell.content).replace(/\|/g, '\\|').replace(/\n/g, '<br>')));
+      return `| ${cells.join(' | ')} |`;
+    }
+    case 'table_cell':
+    case 'table_header': return serializeInline(node.content);
     default: return node.textContent;
   }
 }
@@ -498,6 +530,46 @@ export function serializeMarkdown(doc: PMNode): string {
   const parts: string[] = [];
   doc.forEach((child) => parts.push(serializeBlock(child, '')));
   return parts.length === 1 && parts[0] === '' ? '' : parts.join('\n\n') + '\n';
+}
+
+/** Serialize a copied ProseMirror Slice as clean Markdown source for `text/plain` clipboard. */
+export function serializeSliceMarkdown(slice: Slice): string {
+  let { content, openStart, openEnd } = slice;
+  while (openStart > 1 && openEnd > 1 && content.childCount === 1 && content.firstChild!.childCount === 1) {
+    const first = content.firstChild!;
+    if ((first.type.name === 'ordered_list' || first.type.name === 'bullet_list') && first.firstChild!.childCount !== 1) break;
+    openStart--;
+    openEnd--;
+    content = first.content;
+  }
+  if (content.childCount === 1 && openStart === 1 && openEnd === 1) {
+    const only = content.firstChild!;
+    if (only.type.name === 'code_block' || only.type.name === 'front_matter') return only.textContent;
+    if (only.isTextblock) return serializeInline(only.content);
+  }
+  const parts: string[] = [];
+  content.forEach((child) => parts.push(serializeBlock(child, '')));
+  return parts.join('\n\n');
+}
+
+const MARKDOWN_PASTE_RE = /(?:^|\n)\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|a\.\s|>\s?|```|~~~|\$\$|\[TOC\]|---\s*$|\|[^\n]+\|\s*\n\s*\|[\s:|-]+\|)|(?:\*\*|__|~~|==)[^*\s~=\n]|`[^`\n]+`|!?\[[^\]]+\]\([^)]+\)|<(?:strong|b|em|i|code|del|s|strike|mark|sub|sup|a|img|ul|ol|p)\b/i;
+
+/** Parse plain-text clipboard content: Markdown syntax becomes rich nodes, ordinary text preserves context marks / line breaks. */
+export function parseClipboardText(text: string, $context: ResolvedPos, plain: boolean): Slice {
+  const normalized = text.replace(/\r\n?/g, '\n');
+  if (!plain && MARKDOWN_PASTE_RE.test(normalized)) {
+    const parsed = parseMarkdown(normalized);
+    if (parsed.childCount === 1 && parsed.firstChild?.type.name === 'paragraph' && !parsed.firstChild.attrs.indent) {
+      return new Slice(parsed.firstChild.content, 0, 0);
+    }
+    return new Slice(parsed.content, 0, 0);
+  }
+  const marks = $context.marks();
+  const lines = normalized.split('\n');
+  if (lines.length === 1) {
+    return new Slice(lines[0] ? Fragment.from(S.text(lines[0], marks)) : Fragment.empty, 0, 0);
+  }
+  return new Slice(Fragment.from(lines.map((line) => S.nodes.paragraph.create(null, line ? S.text(line, marks) : undefined))), 1, 1);
 }
 
 export const docPlainText = (doc: PMNode): string =>

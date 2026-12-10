@@ -9,7 +9,7 @@ import EditorToolbar, { TableDialog, trapDialogKeys, type ToolbarActiveState } f
 import FindBar from './FindBar';
 import SlashMenu from './SlashMenu';
 import { changeSourceFormat, headingSourceOffsets, type EditorCommand } from './commands';
-import { docPlainText, extractHeadings, parseMarkdown, serializeMarkdown, type EditorHeading } from './markdown';
+import { docPlainText, extractHeadings, parseClipboardText, parseMarkdown, serializeMarkdown, serializeSliceMarkdown, type EditorHeading } from './markdown';
 import { buildNodeViews } from './nodeviews';
 import { buildEditorPlugins, deleteBlockAt, executeEditorCommand, findPluginKey, inspectToolbarState, moveBlockByStep, moveBlockToIndex } from './plugins';
 import { sanitizeLinkHref } from './schema';
@@ -188,6 +188,8 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         onDocChange: (cb) => { docListenersRef.current.add(cb); return () => docListenersRef.current.delete(cb); },
         scrollToHeading: (idx) => { mount.querySelectorAll('h1,h2,h3,h4,h5,h6')[idx]?.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
       }),
+      clipboardTextSerializer: (slice) => serializeSliceMarkdown(slice),
+      clipboardTextParser: (text, $context, plain) => parseClipboardText(text, $context, plain),
       handlePaste: (v, e) => uploadImages(v, e.clipboardData?.files) && (e.preventDefault(), true),
       handleDrop: (v, e) => uploadImages(v, e.dataTransfer?.files) && (e.preventDefault(), true),
       dispatchTransaction(tr) {

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { EditorState, TextSelection } from 'prosemirror-state';
 import { history, redo, undo } from 'prosemirror-history';
-import { docPlainText, extractHeadings, parseMarkdown, serializeMarkdown } from './markdown.ts';
+import { docPlainText, extractHeadings, parseClipboardText, parseMarkdown, serializeMarkdown, serializeSliceMarkdown } from './markdown.ts';
 import {
   computeMatches,
   deleteBlockAt,
@@ -425,4 +425,89 @@ test('CJK and trailing-space bold parsing + clean whitespace-outside serializati
   const serialized = serializeMarkdown(docWithSpace);
   assert.equal(serialized.trim(), '**workflow（prompt chaining）** ：把任务拆解');
   assert.equal(serializeMarkdown(parseMarkdown(serialized)), serialized);
+});
+
+test('inline HTML marks (strong/em/del/code/a) in lists & paragraphs parse cleanly and clipboard roundtrips Markdown source', () => {
+  // 1. Legacy 1.8.8 / Vditor indented HTML lists containing <strong>, <code>, <em>, <del>, <a>
+  const htmlList = [
+    '<ul>',
+    '<li data-typepro-indent="1" style="margin-left: 28px; --note-list-indent-level: 1;"><strong>构建块</strong>：通过检索、工具、记忆增强LLM</li>',
+    '<li data-typepro-indent="1" style="margin-left: 28px;"><strong>workflow（prompt chaining） </strong>：把任务拆解</li>',
+    '<li data-typepro-indent="1" style="margin-left: 28px;">含 <code>$x$ &amp; a~b~</code>、<em>斜体</em>、<del>删除</del> 和 <a href="https://example.com">链接</a></li>',
+    '</ul>',
+  ].join('\n');
+
+  const doc = parseMarkdown(htmlList);
+  const marksSeen = new Set();
+  doc.descendants((n) => {
+    if (n.isText) {
+      assert.doesNotMatch(n.text, /<\/?(?:strong|b|em|i|code|del|s|a)\b/i, `literal HTML leaked: ${n.text}`);
+      for (const m of n.marks) marksSeen.add(m.type.name);
+      if (n.marks.some((m) => m.type.name === 'code')) assert.equal(n.text, '$x$ & a~b~');
+    }
+  });
+  for (const name of ['strong', 'code', 'em', 'strike', 'link']) assert.ok(marksSeen.has(name), `missing mark ${name}`);
+
+  const migrated = serializeMarkdown(doc);
+  assert.match(migrated, /\*\*构建块\*\*：通过检索/);
+  assert.match(migrated, /\*\*workflow（prompt chaining）\*\* ：把任务拆解/);
+  assert.match(migrated, /`\$x\$ & a~b~`/);
+  assert.doesNotMatch(migrated, /<strong>|<code>/);
+  assert.equal(serializeMarkdown(parseMarkdown(migrated)), migrated);
+
+  // 2. serializeSliceMarkdown copies real Markdown source (inline & multi-block)
+  const srcMd = [
+    '# 标题',
+    '',
+    '3. 构建块（增强LLM）、workflow、agent',
+    '   - **构建块**：通过检索、工具、记忆增强LLM',
+    '   - **workflow（prompt chaining）**：把任务拆解',
+  ].join('\n');
+  const srcDoc = parseMarkdown(srcMd);
+  let boldStart = 0, boldEnd = 0, listStart = 0, listEnd = 0;
+  srcDoc.descendants((n, pos) => {
+    if (n.isText && n.text === '构建块' && n.marks.some((m) => m.type.name === 'strong')) {
+      boldStart = pos; boldEnd = pos + n.nodeSize;
+    }
+    if (n.type.name === 'ordered_list') { listStart = pos + 2; listEnd = pos + n.nodeSize - 2; }
+  });
+  // Inline selection inside nested bullet item -> clean inline Markdown (no spurious outer list wrapper)
+  const inlineSlice = TextSelection.create(srcDoc, boldStart, boldEnd + 5).content();
+  assert.equal(serializeSliceMarkdown(inlineSlice), '**构建块**：通过检索');
+
+  // Nested list selection -> clean Markdown list source
+  const listSlice = TextSelection.create(srcDoc, listStart + 1, listEnd - 1).content();
+  const copiedListMd = serializeSliceMarkdown(listSlice);
+  assert.match(copiedListMd, /^3\. 构建块/m);
+  assert.match(copiedListMd, /- \*\*构建块\*\*：通过检索/m);
+  assert.match(copiedListMd, /- \*\*workflow（prompt chaining）\*\*：把任务拆解/m);
+
+  // 3. parseClipboardText parses Markdown source when plain=false, preserves context marks for plain text, respects plain=true
+  const targetDoc = parseMarkdown('目标文档');
+  const ctx = targetDoc.resolve(1);
+  const pastedList = parseClipboardText(copiedListMd, ctx, false);
+  assert.equal(pastedList.content.firstChild?.type.name, 'ordered_list');
+  let pastedStrong = 0;
+  pastedList.content.descendants((n) => { if (n.isText && n.marks.some((m) => m.type.name === 'strong')) pastedStrong++; });
+  assert.equal(pastedStrong, 2);
+
+  const pastedInline = parseClipboardText('**构建块**：说明', ctx, false);
+  assert.equal(pastedInline.openStart, 0);
+  assert.equal(pastedInline.content.firstChild?.isText, true);
+  assert.equal(pastedInline.content.firstChild?.marks[0]?.type.name, 'strong');
+
+  const plainShiftPaste = parseClipboardText('**不解析**', ctx, true);
+  assert.equal(plainShiftPaste.content.firstChild?.text, '**不解析**');
+  assert.equal(plainShiftPaste.content.firstChild?.marks.length, 0);
+
+  // Plain non-Markdown word pasted inside bold inherits bold context mark
+  const boldDoc = parseMarkdown('**粗体**');
+  const boldCtx = boldDoc.resolve(2);
+  const plainInBold = parseClipboardText('追加', boldCtx, false);
+  assert.equal(plainInBold.content.firstChild?.marks.some((m) => m.type.name === 'strong'), true);
+
+  // 4. Wiring guards in MarkdownEditor.tsx
+  const editorSrc = fs.readFileSync(new URL('./MarkdownEditor.tsx', import.meta.url), 'utf8');
+  assert.match(editorSrc, /clipboardTextSerializer:/);
+  assert.match(editorSrc, /clipboardTextParser:/);
 });

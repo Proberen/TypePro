@@ -196,9 +196,34 @@ const simpleMark = (tag: string, extraTags: string[] = []): MarkSpec => ({
 });
 
 const marks: Record<string, MarkSpec> = {
-  strong: simpleMark('strong', ['b']),
-  em: simpleMark('em', ['i']),
-  strike: simpleMark('s', ['del', 'strike']),
+  strong: {
+    parseDOM: [
+      { tag: 'strong' },
+      { tag: 'b', getAttrs: (d) => (d as HTMLElement).style.fontWeight !== 'normal' && null },
+      { style: 'font-weight=400', clearMark: (m) => m.type.name === 'strong' },
+      { style: 'font-weight', getAttrs: (v) => /^(bold(er)?|[6-9]\d{2,})$/.test(String(v)) && null },
+    ],
+    toDOM: () => ['strong', 0],
+  },
+  em: {
+    parseDOM: [
+      { tag: 'em' },
+      { tag: 'i' },
+      { style: 'font-style=italic' },
+      { style: 'font-style=normal', clearMark: (m) => m.type.name === 'em' },
+    ],
+    toDOM: () => ['em', 0],
+  },
+  strike: {
+    parseDOM: [
+      { tag: 's' },
+      { tag: 'del' },
+      { tag: 'strike' },
+      { style: 'text-decoration', getAttrs: (v) => /line-through/.test(String(v)) && null },
+      { style: 'text-decoration-line', getAttrs: (v) => /line-through/.test(String(v)) && null },
+    ],
+    toDOM: () => ['s', 0],
+  },
   code: { excludes: '_', ...simpleMark('code') },
   mark: simpleMark('mark'),
   sub: simpleMark('sub'),
