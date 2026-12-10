@@ -383,7 +383,6 @@ export default function App() {
     setContext({ kind, bookId: b, docId: d, x: Math.max(10, Math.min(r.right - 246, innerWidth - 256)), y: Math.max(10, Math.min(r.bottom + 6, innerHeight - 390)) });
   }, [collect]);
   const goHome = useCallback(() => { collect(); setView('home'); setMobileOpen(false); setContext(null); editor.current = null; activeIdRef.current = null; }, [collect]);
-  const closeOutline = useCallback(() => { setOutlineOpen(false); requestAnimationFrame(() => outlineToggleRef.current?.focus()); }, []);
   const run = async (fn: () => Promise<void>) => { setBusy(true); setMessage(''); try { await fn(); } catch (e) { report(e); } finally { setBusy(false); } };
 
   async function changePlugins(plugins: Workspace['plugins'], syncInstallations = true) {
@@ -595,10 +594,10 @@ export default function App() {
                   <MarkdownEditor documentId={activeDoc.id} markdown={activeDoc.markdown} mode={mode} theme={resolvedTheme}
                     documentTools={
                       <div className={`document-tools ${outlineOpen ? 'outline-open' : ''}`}>
-                        <button ref={outlineToggleRef} className="icon-button outline-toggle" aria-label="文档大纲" title="文档大纲 · ⌘ ⌃ 1" aria-controls="document-outline" aria-expanded={outlineOpen} onClick={() => setOutlineOpen((v) => !v)}><ListTree size={17} /></button>
+                        <button ref={outlineToggleRef} className={`icon-button outline-toggle ${outlineOpen ? 'is-active' : ''}`} aria-label={outlineOpen ? '收起大纲' : '展开大纲'} title={outlineOpen ? '收起大纲 · ⌘ ⌃ 1' : '展开大纲 · ⌘ ⌃ 1'} aria-controls="document-outline" aria-expanded={outlineOpen} onClick={() => setOutlineOpen((v) => !v)}><ListTree size={17} /></button>
                       </div>
                     }
-                    documentOutline={outlineOpen ? <Outline key={activeDoc.id} headings={headings} activeId={activeHeadingId} onJump={(id) => editor.current?.scrollToHeading(id)} onClose={closeOutline} /> : null}
+                    documentOutline={outlineOpen ? <Outline key={activeDoc.id} headings={headings} activeId={activeHeadingId} onJump={(id) => editor.current?.scrollToHeading(id)} /> : null}
                     trackEdits={host.current?.hasDocumentSubscribers() || false}
                     onChange={(md, edit) => writeDocument(activeDoc.id, md, edit)}
                     onReady={(api) => { editor.current = api; setHeadings(api.getHeadings()); if (openingBodyTerm.current) { api.findBodyText(openingBodyTerm.current); openingBodyTerm.current = undefined; } }}

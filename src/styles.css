@@ -220,29 +220,28 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
 .editor-status.error { color: var(--danger); }
 .retry { color: var(--accent-text); text-decoration: underline; font-size: 11px; }
 
-/* Document Outline (Unified with Document Canvas Plane) */
-.document-tools { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 25; pointer-events: none; }
+/* Document Outline (Unified Flat Left Rail · Fixed Toggle Position) */
+.document-tools { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 35; pointer-events: none; }
 .document-tools > .outline-toggle {
   position: absolute; left: 16px; top: 18px; width: 32px; height: 32px; pointer-events: auto;
   background: transparent; border: 1px solid transparent; color: var(--muted);
   transition: background 0.14s, border-color 0.14s, color 0.14s;
 }
 .document-tools > .outline-toggle:hover { background: var(--hover); border-color: var(--border); color: var(--text); }
-.document-tools.outline-open > .outline-toggle { visibility: hidden; }
+.document-tools > .outline-toggle.is-active { background: var(--accent-wash); color: var(--accent-text); }
 .document-outline {
-  position: absolute; top: 0; bottom: 0;
-  left: calc(var(--prose-left, 240px) - var(--outline-w, 212px) - var(--outline-gap, 28px));
-  width: var(--outline-w, 212px); margin: 0; z-index: 20;
+  position: absolute; top: 0; bottom: 0; left: 0;
+  width: clamp(208px, calc(var(--prose-left, 240px) - 24px), 252px);
+  margin: 0; z-index: 20;
   background: var(--canvas);
-  border: 0; border-right: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  border-radius: 0; box-shadow: none;
+  border: 0; border-radius: 0; box-shadow: none;
   display: flex; flex-direction: column; overflow: hidden;
 }
 .document-outline > header {
-  display: flex; align-items: center; justify-content: space-between; flex: none;
-  min-height: 44px; padding: 22px 10px 8px 20px; color: var(--muted); font-size: 12px; font-weight: 600;
+  display: flex; align-items: center; flex: none;
+  height: 56px; padding: 18px 14px 6px 56px; color: var(--muted); font-size: 12px; font-weight: 600;
 }
-.document-outline nav { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 0 10px 24px 12px; scrollbar-width: thin; min-height: 0; }
+.document-outline nav { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 4px 12px 24px 14px; scrollbar-width: thin; min-height: 0; }
 .document-outline ul { list-style: none; margin: 0; padding: 0; }
 .document-outline li > ul { padding-left: 14px; }
 .outline-item { display: flex; align-items: center; min-height: 32px; border-radius: 7px; color: var(--muted); transition: background 0.14s, color 0.14s; }
@@ -376,7 +375,9 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
 }
 @container (max-width: 820px) {
   .document-tools > .outline-toggle { left: 12px; top: 12px; background: var(--panel); border-color: var(--border); }
+  .document-tools > .outline-toggle.is-active { background: var(--accent-wash); border-color: var(--accent-ring); color: var(--accent-text); }
   .document-outline { left: 0; width: min(268px, calc(100cqi - 40px)); background: var(--glass-strong); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); border-right: 1px solid var(--border); border-radius: 0 var(--radius-md) var(--radius-md) 0; box-shadow: var(--shadow); z-index: 30; }
+  .document-outline > header { height: 50px; padding: 12px 14px 6px 52px; }
 }
 @media (max-width: 700px) {
   :root { --glass-blur: blur(12px) saturate(145%); }

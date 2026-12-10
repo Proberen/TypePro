@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, X } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { EditorHeading } from './editor/markdown';
 
@@ -18,9 +18,9 @@ function hierarchy(headings: EditorHeading[]): Node[] {
 }
 
 export default memo(function Outline({
-  headings, activeId, onJump, onClose,
+  headings, activeId, onJump,
 }: {
-  headings: EditorHeading[]; activeId?: string; onJump: (id: string) => void; onClose: () => void;
+  headings: EditorHeading[]; activeId?: string; onJump: (id: string) => void;
 }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState('');
@@ -60,7 +60,6 @@ export default memo(function Outline({
     <aside className="document-outline" id="document-outline" aria-label="文档大纲">
       <header>
         <span>大纲</span>
-        <button className="icon-button" onClick={onClose} aria-label="收起大纲"><X size={15} /></button>
       </header>
       <nav ref={navRef} aria-label="标题层级">
         {tree.length ? branch(tree) : <p>添加标题后，大纲会显示在这里。</p>}
