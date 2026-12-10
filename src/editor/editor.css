@@ -55,14 +55,18 @@
 .more-tools button:hover { background: var(--accent-wash); color: var(--accent-text); }
 
 /* Editor Body & Single Native Scroll Container */
-.editor-body-flex { flex: 1; min-height: 0; position: relative; display: flex; overflow: hidden; }
-.editor-surface {
-  flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden;
-  position: relative; scroll-padding-top: 72px;
-  padding: 28px max(28px, calc((100% - var(--document-max-width)) / 2)) 160px max(60px, calc((100% - var(--document-max-width)) / 2));
+.editor-body-flex {
+  flex: 1; min-height: 0; position: relative; display: flex; overflow: hidden;
+  container-type: inline-size;
+  --outline-w: 212px;
+  --outline-gap: 28px;
+  --prose-left: max(calc(var(--outline-w) + var(--outline-gap)), calc((100cqi - var(--document-max-width)) / 2));
+  --prose-right: max(28px, calc(100cqi - var(--document-max-width) - var(--prose-left)));
 }
-.document-outline + .editor-surface {
-  padding: 28px max(28px, calc(100% - var(--document-max-width) - clamp(28px, 3.5vw, 48px))) 160px clamp(28px, 3.5vw, 48px);
+.editor-surface {
+  flex: 1; width: 100%; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  position: relative; scroll-padding-top: 72px;
+  padding: 28px var(--prose-right) 160px var(--prose-left);
 }
 .tp-prosemirror-host.is-hidden { display: none; }
 .markdown-source-host { min-height: 60vh; }
@@ -209,13 +213,9 @@
 .tp-block-handle > button { cursor: grab; touch-action: none; }
 .tp-block-handle > button:active { cursor: grabbing; }
 .tp-drop-indicator {
-  position: absolute; left: max(60px, calc((100% - var(--document-max-width)) / 2)); right: max(28px, calc((100% - var(--document-max-width)) / 2));
+  position: absolute; left: var(--prose-left); right: var(--prose-right);
   height: 2.5px; border-radius: 999px; background: var(--accent); pointer-events: none; z-index: 26;
   box-shadow: 0 0 0 2px var(--accent-wash);
-}
-.document-outline + .editor-surface .tp-drop-indicator {
-  left: clamp(28px, 3.5vw, 48px);
-  right: max(28px, calc(100% - var(--document-max-width) - clamp(28px, 3.5vw, 48px)));
 }
 
 /* Live Table of Contents Block */
@@ -315,6 +315,11 @@
 .table-grid i { height: 14px; border-radius: 3px; background: var(--canvas); border: 1px solid var(--border); }
 .table-grid i.th { background: var(--accent-wash); border-color: var(--accent-ring); }
 .table-header-option, .table-size-label { font-size: 12px; color: var(--muted); text-align: center; }
+
+@container (max-width: 820px) {
+  .editor-surface { padding: 52px 20px 120px; }
+  .tp-drop-indicator { left: 20px; right: 20px; }
+}
 
 @media (max-width: 700px) {
   .editor-surface { padding: 52px 16px 120px; }
