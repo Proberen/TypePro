@@ -15,6 +15,7 @@ import {
   moveBlockByStep,
   moveBlockToIndex,
   outdentCommand,
+  toggleListCommand,
 } from './plugins.ts';
 import { tableEditing } from 'prosemirror-tables';
 import { editorSchema as S, sanitizeLinkHref, sanitizeTextStyle, tableMarkdown } from './schema.ts';
@@ -510,4 +511,142 @@ test('inline HTML marks (strong/em/del/code/a) in lists & paragraphs parse clean
   const editorSrc = fs.readFileSync(new URL('./MarkdownEditor.tsx', import.meta.url), 'utf8');
   assert.match(editorSrc, /clipboardTextSerializer:/);
   assert.match(editorSrc, /clipboardTextParser:/);
+});
+
+test('ordered/unordered list indentation, cross-list adoption, type conversion, multi-select indent, and Backspace ladder', () => {
+  const apply = (stateRef, cmd) => cmd(stateRef.s, (tr) => { stateRef.s = stateRef.s.apply(tr); });
+
+  // 1. Cross-list Tab adoption: `- 子项 1` & `- 子项 2` between `1.` and `2.` nest cleanly into `1.` and re-join `<ol>`
+  const st1 = { s: makeState('1. 父项\n\n- 子项 1\n- 子项 2\n\n2. 第二项\n') };
+  const findTextPos = (doc, text) => {
+    let hit = -1;
+    doc.descendants((n, pos) => { if (hit < 0 && n.isText && n.text === text) hit = pos; });
+    return hit;
+  };
+  let p = findTextPos(st1.s.doc, '子项 1');
+  st1.s = st1.s.apply(st1.s.tr.setSelection(TextSelection.create(st1.s.doc, p)));
+  assert.equal(apply(st1, indentCommand), true);
+  // Now Tab on `子项 2` appends to nested ul AND merges `2. 第二项` back into the single <ol>
+  p = findTextPos(st1.s.doc, '子项 2');
+  st1.s = st1.s.apply(st1.s.tr.setSelection(TextSelection.create(st1.s.doc, p)));
+  assert.equal(apply(st1, indentCommand), true);
+  assert.equal(st1.s.doc.childCount, 1);
+  assert.equal(st1.s.doc.child(0).type.name, 'ordered_list');
+  assert.equal(st1.s.doc.child(0).childCount, 2);
+  const adoptedMd = serializeMarkdown(st1.s.doc);
+  assert.doesNotMatch(adoptedMd, /data-typepro-indent/);
+  assert.equal(adoptedMd, '1. 父项\n   - 子项 1\n   - 子项 2\n2. 第二项\n');
+
+  // 2. Toggle & convert list types without double-nesting markers
+  const st2 = { s: makeState('1. A\n2. B\n3. C\n') };
+  p = findTextPos(st2.s.doc, 'B');
+  st2.s = st2.s.apply(st2.s.tr.setSelection(TextSelection.create(st2.s.doc, p)));
+  assert.equal(inspectToolbarState(st2.s).list, 'ordered');
+  assert.equal(apply(st2, toggleListCommand('bullet')), true);
+  assert.equal(inspectToolbarState(st2.s).list, 'bullet');
+  assert.equal(serializeMarkdown(st2.s.doc), '1. A\n\n- B\n\n1. C\n');
+  // Convert bullet -> task -> toggle task off to plain paragraph
+  assert.equal(apply(st2, toggleListCommand('task')), true);
+  assert.equal(inspectToolbarState(st2.s).list, 'task');
+  assert.match(serializeMarkdown(st2.s.doc), /- \[ \] B/);
+  assert.equal(apply(st2, toggleListCommand('task')), true);
+  assert.equal(inspectToolbarState(st2.s).list, '');
+  assert.equal(serializeMarkdown(st2.s.doc), '1. A\n\nB\n\n1. C\n');
+
+  // 3. Legacy data-typepro-indent: sinking 2nd indented item clears redundant indent; lifting restores parent indent
+  const legacyMd = '<ul>\n<li data-typepro-indent="1" style="margin-left:24px">父</li>\n<li data-typepro-indent="1" style="margin-left:24px">子</li>\n</ul>\n';
+  const st3 = { s: makeState(legacyMd) };
+  p = findTextPos(st3.s.doc, '子');
+  st3.s = st3.s.apply(st3.s.tr.setSelection(TextSelection.create(st3.s.doc, p)));
+  assert.equal(apply(st3, indentCommand), true);
+  const nestedParent = st3.s.doc.child(0).child(0);
+  const nestedChild = nestedParent.child(1).child(0);
+  assert.equal(nestedParent.attrs.indent, 1);
+  assert.equal(nestedChild.attrs.indent, 0, 'sunk child must not double-count manual indent');
+  // Outdenting nested child restores parent indent = 1 instead of jumping to 0
+  assert.equal(apply(st3, outdentCommand), true);
+  assert.equal(st3.s.doc.child(0).child(1).attrs.indent, 1);
+
+  // 4. Multi-item Tab / Shift-Tab indents & outdents ALL selected items together
+  const st4 = { s: makeState('- 一\n- 二\n') };
+  const p1 = findTextPos(st4.s.doc, '一'), p2 = findTextPos(st4.s.doc, '二') + 1;
+  st4.s = st4.s.apply(st4.s.tr.setSelection(TextSelection.create(st4.s.doc, p1, p2)));
+  assert.equal(apply(st4, indentCommand), true);
+  assert.equal(st4.s.doc.child(0).child(0).attrs.indent, 1);
+  assert.equal(st4.s.doc.child(0).child(1).attrs.indent, 1);
+  assert.equal(apply(st4, outdentCommand), true);
+  assert.equal(st4.s.doc.child(0).child(0).attrs.indent, 0);
+  assert.equal(st4.s.doc.child(0).child(1).attrs.indent, 0);
+
+  // 5. Backspace at offset 0 of non-empty list items unwinds cleanly
+  // 5a: Nested non-empty item outdents 1 level
+  const st5a = { s: makeState('1. 父\n   - 子\n') };
+  p = findTextPos(st5a.s.doc, '子');
+  st5a.s = st5a.s.apply(st5a.s.tr.setSelection(TextSelection.create(st5a.s.doc, p)));
+  assert.equal(apply(st5a, listBackspaceCommand), true);
+  assert.equal(serializeMarkdown(st5a.s.doc), '1. 父\n2. 子\n');
+
+  // 5b: First non-empty item under heading unlists to plain paragraph (does NOT merge into heading)
+  const st5b = { s: makeState('# 标题\n\n- 第一项\n') };
+  p = findTextPos(st5b.s.doc, '第一项');
+  st5b.s = st5b.s.apply(st5b.s.tr.setSelection(TextSelection.create(st5b.s.doc, p)));
+  assert.equal(apply(st5b, listBackspaceCommand), true);
+  assert.equal(st5b.s.doc.child(0).type.name, 'heading');
+  assert.equal(st5b.s.doc.child(0).textContent, '标题');
+  assert.equal(st5b.s.doc.child(1).type.name, 'paragraph');
+  assert.equal(st5b.s.doc.child(1).textContent, '第一项');
+
+  // 6. Multi-block list item (paragraph + code_block) roundtrips cleanly with blank line separator
+  const multiBlockMd = '1. 步骤\n\n   ```js\n   const x = 1;\n   ```\n';
+  const mbDoc = parseMarkdown(multiBlockMd);
+  assert.equal(serializeMarkdown(mbDoc), multiBlockMd);
+  assert.equal(serializeMarkdown(parseMarkdown(serializeMarkdown(mbDoc))), multiBlockMd);
+
+  // 7. Indented paragraph <-> list bidirectional linkage
+  // 7a: Tab first on standalone paragraph, then toggle bullet -> indent moves from <p> to <li> (zero gap), toggle off restores <p indent=1>
+  const st7a = { s: makeState('独立段落\n', 2) };
+  assert.equal(apply(st7a, indentCommand), true);
+  assert.equal(st7a.s.doc.child(0).attrs.indent, 1);
+  assert.equal(apply(st7a, toggleListCommand('bullet')), true);
+  const li7a = st7a.s.doc.child(0).child(0);
+  assert.equal(li7a.attrs.indent, 1);
+  assert.equal(li7a.firstChild.attrs.indent, 0, 'inner <p> must have indent=0 so bullet and text stay adjacent');
+  assert.equal(apply(st7a, toggleListCommand('bullet')), true);
+  assert.equal(st7a.s.doc.child(0).type.name, 'paragraph');
+  assert.equal(st7a.s.doc.child(0).attrs.indent, 1);
+
+  // 7b: Indented paragraph right after `1. 父项` converted to bullet -> nests directly inside `1. 父项`
+  const st7b = { s: makeState('1. 父项\n\n子项\n') };
+  p = findTextPos(st7b.s.doc, '子项');
+  st7b.s = st7b.s.apply(st7b.s.tr.setSelection(TextSelection.create(st7b.s.doc, p)));
+  assert.equal(apply(st7b, indentCommand), true);
+  assert.equal(apply(st7b, toggleListCommand('bullet')), true);
+  assert.equal(serializeMarkdown(st7b.s.doc), '1. 父项\n   - 子项\n');
+
+  // 7c: Mismatched sibling manual indents never jump multiple levels or backwards on Tab
+  const mismatchMd = '<ul>\n<li data-typepro-indent="2" style="margin-left:48px">深</li>\n<li>浅</li>\n</ul>\n';
+  const st7c = { s: makeState(mismatchMd) };
+  p = findTextPos(st7c.s.doc, '浅');
+  st7c.s = st7c.s.apply(st7c.s.tr.setSelection(TextSelection.create(st7c.s.doc, p)));
+  assert.equal(apply(st7c, indentCommand), true);
+  assert.equal(st7c.s.doc.child(0).childCount, 2, 'must step 0->1 instead of jumping into indent=2 sibling');
+  assert.equal(st7c.s.doc.child(0).child(1).attrs.indent, 1);
+  assert.equal(apply(st7c, indentCommand), true);
+  assert.equal(st7c.s.doc.child(0).child(1).attrs.indent, 2);
+  assert.equal(apply(st7c, indentCommand), true);
+  assert.equal(st7c.s.doc.child(0).childCount, 1, 'once equal indent, Tab nests cleanly into previous sibling');
+  assert.equal(st7c.s.doc.child(0).child(0).child(1).child(0).attrs.indent, 0);
+
+  // 7d: Auto-join continuous ordered list (`2.` right after `1.`) and heading conversion from inside a list item
+  const st7d = { s: makeState('1. 第一项\n\n第二项\n') };
+  p = findTextPos(st7d.s.doc, '第二项');
+  st7d.s = st7d.s.apply(st7d.s.tr.setSelection(TextSelection.create(st7d.s.doc, p)));
+  assert.equal(apply(st7d, toggleListCommand('ordered', 2)), true);
+  assert.equal(st7d.s.doc.childCount, 1);
+  assert.equal(serializeMarkdown(st7d.s.doc), '1. 第一项\n2. 第二项\n');
+
+  let hState = makeState('- 标题项\n', 4);
+  const hv = { get state() { return hState; }, dispatch(tr) { hState = hState.apply(tr); } };
+  assert.equal(executeEditorCommand(hv, 'h2'), true);
+  assert.equal(serializeMarkdown(hv.state.doc), '## 标题项\n');
 });

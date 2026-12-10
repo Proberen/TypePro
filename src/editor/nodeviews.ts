@@ -363,8 +363,8 @@ function createListItemView(node: PMNode, view: EditorView, getPos: () => number
   const dom = el('li'), contentDOM = el('div', 'tp-li-body');
   const sync = (n: PMNode) => {
     const i = Number(n.attrs.indent || 0);
-    if (i > 0) { dom.setAttribute('data-typepro-indent', String(i)); dom.style.marginLeft = `${i * 24}px`; }
-    else { dom.removeAttribute('data-typepro-indent'); dom.style.removeProperty('margin-left'); }
+    if (i > 0) { dom.setAttribute('data-typepro-indent', String(i)); dom.style.setProperty('--tp-indent', String(i)); dom.style.marginLeft = `${i * 24}px`; }
+    else { dom.removeAttribute('data-typepro-indent'); dom.style.removeProperty('--tp-indent'); dom.style.removeProperty('margin-left'); }
     if (n.attrs.checked !== null) {
       dom.className = `tp-task-item${n.attrs.checked ? ' is-checked' : ''}`;
       if (!checkbox) {

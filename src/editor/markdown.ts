@@ -459,16 +459,24 @@ function serializeListMarkdown(node: PMNode, prefix: string): string {
   const lines: string[] = [];
   node.forEach((li, _, index) => {
     const marker = ordered ? `${start + index}. ` : '- ', task = li.attrs.checked === null ? '' : (li.attrs.checked ? '[x] ' : '[ ] ');
-    const cont = prefix + ' '.repeat(marker.length), blocks: string[] = [];
+    const cont = prefix + ' '.repeat(marker.length);
+    let itemOut = '';
     li.forEach((child, __, ci) => {
+      let piece = '';
+      const isSubList = child.type.name === 'bullet_list' || child.type.name === 'ordered_list';
       if (ci === 0 && child.type.name === 'paragraph') {
         const split = serializeInline(child.content).split('\n');
-        blocks.push(`${prefix}${marker}${task}${split[0]}`);
-        for (let k = 1; k < split.length; k++) blocks.push(`${cont}${split[k]}`);
-      } else if (child.type.name === 'bullet_list' || child.type.name === 'ordered_list') blocks.push(serializeListMarkdown(child, cont));
-      else blocks.push(serializeBlock(child, '').split('\n').map((l) => (l ? `${cont}${l}` : '')).join('\n'));
+        piece = `${prefix}${marker}${task}${split[0]}`;
+        for (let k = 1; k < split.length; k++) piece += `\n${cont}${split[k]}`;
+      } else if (isSubList) {
+        piece = serializeListMarkdown(child, cont);
+      } else {
+        piece = serializeBlock(child, '').split('\n').map((l) => (l ? `${cont}${l}` : '')).join('\n');
+      }
+      if (ci === 0) itemOut = piece;
+      else itemOut += (isSubList && li.child(ci - 1).type.name === 'paragraph' ? '\n' : '\n\n') + piece;
     });
-    lines.push(blocks.join('\n'));
+    lines.push(itemOut);
   });
   return lines.join('\n');
 }

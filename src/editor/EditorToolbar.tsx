@@ -12,6 +12,7 @@ export interface ToolbarActiveState {
   bold: boolean;
   italic: boolean;
   strike: boolean;
+  list?: string;
 }
 
 interface ToolbarProps {
@@ -21,7 +22,7 @@ interface ToolbarProps {
 }
 
 const moreTools: [string, string, ReactNode][] = [
-  ['ordered', '有序列表', <ListOrdered size={16} />], ['image', '图片', <Image size={16} />],
+  ['alpha', '字母列表', <ListOrdered size={16} />], ['image', '图片', <Image size={16} />],
   ['rule', '分隔线', <Minus size={16} />], ['inlinecode', '行内代码', <Code size={16} />],
   ['mark', '高亮', <Highlighter size={16} />], ['math', '数学公式', <Sigma size={16} />],
   ['sub', '下标', <Subscript size={16} />], ['sup', '上标', <Superscript size={16} />],
@@ -105,8 +106,9 @@ export default function EditorToolbar({ onCommand, onStyle, active }: ToolbarPro
         {btn('table', '插入表格', <Table2 size={16} />)}
         {btn('mermaid', '流程图', <Network size={16} />)}
         <span className="tool-separator" />
-        {btn('bullet', '无序列表', <List size={16} />)}
-        {btn('task', '任务列表', <SquareCheck size={16} />)}
+        {btn('bullet', '无序列表 · ⌘ ⌥ U', <List size={16} />, active.list === 'bullet')}
+        {btn('ordered', '有序列表 · ⌘ ⌥ O', <ListOrdered size={16} />, active.list === 'ordered' || active.list === 'alpha')}
+        {btn('task', '任务列表', <SquareCheck size={16} />, active.list === 'task')}
         {btn('quote', '引用', <Quote size={16} />)}
         {btn('link', '链接 · ⌘ K', <Link size={16} />)}
         <button type="button" aria-label="更多工具" title="更多工具" aria-expanded={popover === 'more'} onClick={(e) => toggle('more', e.currentTarget)}>

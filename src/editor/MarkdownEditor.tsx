@@ -48,7 +48,7 @@ export interface MarkdownEditorProps {
   trackEdits?: boolean;
 }
 
-const DEFAULT_ACTIVE: ToolbarActiveState = { heading: 'paragraph', fontFamily: '', bold: false, italic: false, strike: false };
+const DEFAULT_ACTIVE: ToolbarActiveState = { heading: 'paragraph', fontFamily: '', bold: false, italic: false, strike: false, list: '' };
 const TABLE_ACTIONS: ([string, string, boolean?] | null)[] = [
   ['table-row-before', '上方插行'], ['table-row-after', '下方插行'], ['table-row-del', '删行'], null,
   ['table-col-before', '左侧插列'], ['table-col-after', '右侧插列'], ['table-col-del', '删列'], null,
@@ -196,7 +196,7 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         const nextState = view.state.apply(tr);
         view.updateState(nextState);
         const tb = inspectToolbarState(nextState);
-        setToolbar({ heading: tb.heading, fontFamily: tb.fontFamily, bold: tb.bold, italic: tb.italic, strike: tb.strike });
+        setToolbar({ heading: tb.heading, fontFamily: tb.fontFamily, bold: tb.bold, italic: tb.italic, strike: tb.strike, list: tb.list });
         setInTable(tb.inTable);
         const fs = findPluginKey.getState(nextState);
         if (fs) setFind((f) => (f.total === fs.matches.length && f.index === fs.index ? f : { ...f, total: fs.matches.length, index: fs.index }));

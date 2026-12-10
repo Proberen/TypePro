@@ -1,11 +1,11 @@
-import { baseKeymap, chainCommands, exitCode, lift, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands';
+import { baseKeymap, chainCommands, exitCode, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands';
 import { dropCursor } from 'prosemirror-dropcursor';
 import { gapCursor } from 'prosemirror-gapcursor';
 import { closeHistory, history, redo, undo } from 'prosemirror-history';
 import { InputRule, inputRules, textblockTypeInputRule, wrappingInputRule } from 'prosemirror-inputrules';
 import { keymap } from 'prosemirror-keymap';
-import type { MarkType, Node as PMNode } from 'prosemirror-model';
 import { liftListItem, sinkListItem, splitListItem, wrapInList } from 'prosemirror-schema-list';
+import { Fragment, type MarkType, type Node as PMNode, type NodeType } from 'prosemirror-model';
 import { NodeSelection, Plugin, PluginKey, TextSelection, type Command, type EditorState, type Transaction } from 'prosemirror-state';
 import { CellSelection, TableMap, addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables';
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
@@ -21,39 +21,450 @@ function findAncestor(state: EditorState, name: string): { node: PMNode; pos: nu
   return null;
 }
 
-const atomicDispatch = (dispatch?: (tr: Transaction) => void) => (dispatch ? (tr: Transaction) => dispatch(closeHistory(tr)) : undefined);
+const isListNode = (node: PMNode | null | undefined): boolean =>
+  !!node && (node.type === S.nodes.bullet_list || node.type === S.nodes.ordered_list);
+
+const sameListKind = (a: PMNode, b: PMNode): boolean =>
+  a.type === b.type && (a.type !== S.nodes.ordered_list || a.attrs.listType === b.attrs.listType);
+
+function listKindOf(listNode: PMNode, liNode: PMNode): 'bullet' | 'ordered' | 'alpha' | 'task' {
+  if (liNode.attrs.checked !== null) return 'task';
+  if (listNode.type === S.nodes.ordered_list) return listNode.attrs.listType === 'alpha' ? 'alpha' : 'ordered';
+  return 'bullet';
+}
+
+function collectSelectedListItems(state: EditorState): { listPos: number; listDepth: number; listNode: PMNode; firstIdx: number; lastIdx: number; firstItemPos: number } | null {
+  const { $from, $to } = state.selection;
+  let liDepth = -1;
+  for (let d = $from.depth; d > 0; d--) {
+    if ($from.node(d).type === S.nodes.list_item) { liDepth = d; break; }
+  }
+  if (liDepth < 2) return null;
+  const listDepth = liDepth - 1;
+  const listNode = $from.node(listDepth);
+  if (!isListNode(listNode)) return null;
+  const listPos = $from.before(listDepth);
+  const firstIdx = $from.index(listDepth);
+  let lastIdx = firstIdx;
+  if ($to.pos > $from.pos && $to.depth >= listDepth && $to.before(listDepth) === listPos) {
+    lastIdx = Math.max(firstIdx, $to.index(listDepth));
+  }
+  let firstItemPos = listPos + 1;
+  for (let i = 0; i < firstIdx; i++) firstItemPos += listNode.child(i).nodeSize;
+  return { listPos, listDepth, listNode, firstIdx, lastIdx, firstItemPos };
+}
+
+function liftListItemPreservingIndent(state: EditorState, dispatch?: (tr: Transaction) => void, preserveSelfIndentToPara = false): boolean {
+  const { $from } = state.selection;
+  let innerLiDepth = -1, selfIndent = 0, parentLiIndent = 0;
+  for (let d = $from.depth; d > 0; d--) {
+    if ($from.node(d).type === S.nodes.list_item) {
+      if (innerLiDepth === -1) { innerLiDepth = d; selfIndent = clampIndent($from.node(d).attrs.indent); }
+      else { parentLiIndent = clampIndent($from.node(d).attrs.indent); break; }
+    }
+  }
+  return liftListItem(S.nodes.list_item)(state, dispatch ? (tr) => {
+    const nextState = state.apply(tr);
+    const { from, to } = nextState.selection;
+    if (parentLiIndent > 0) {
+      const seen = new Set<number>();
+      nextState.doc.nodesBetween(from, to, (node, pos) => {
+        if (node.type === S.nodes.list_item && !seen.has(pos)) {
+          seen.add(pos);
+          if (clampIndent(node.attrs.indent) !== parentLiIndent) {
+            tr.setNodeMarkup(pos, undefined, { ...node.attrs, indent: parentLiIndent });
+          }
+          return false;
+        }
+        return node.isBlock;
+      });
+    } else if (preserveSelfIndentToPara && selfIndent > 0 && !findAncestor(nextState, 'list_item')) {
+      const seen = new Set<number>();
+      nextState.doc.nodesBetween(from, to, (node, pos) => {
+        if (node.type === S.nodes.paragraph && !seen.has(pos)) {
+          seen.add(pos);
+          tr.setNodeMarkup(pos, undefined, { ...node.attrs, indent: selfIndent });
+          return false;
+        }
+        return node.isBlock;
+      });
+    }
+    dispatch(closeHistory(tr));
+  } : undefined);
+}
+
+function joinWithPrecedingSameList(state: EditorState, dispatch?: (tr: Transaction) => void): boolean {
+  const info = collectSelectedListItems(state);
+  if (!info || info.firstIdx !== 0 || clampIndent(info.listNode.child(0).attrs.indent) > 0) return false;
+  const { listPos, listDepth, listNode } = info;
+  const parentDepth = listDepth - 1;
+  const listIdx = state.selection.$from.index(parentDepth);
+  if (listIdx === 0) return false;
+  const prevList = state.selection.$from.node(parentDepth).child(listIdx - 1);
+  if (!isListNode(prevList) || !sameListKind(prevList, listNode)) return false;
+  if (listNode.type === S.nodes.ordered_list) {
+    const expectedNext = Number(prevList.attrs.start || 1) + prevList.childCount;
+    if (Number(listNode.attrs.start || 1) !== expectedNext) return false;
+  }
+  if (!state.tr.doc.resolve(listPos).parent) return false;
+  try {
+    const tr = state.tr.join(listPos);
+    dispatch?.(closeHistory(tr));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function appendSteps(target: Transaction, source: Transaction): Transaction {
+  for (const step of source.steps) target.step(step);
+  const max = target.doc.content.size;
+  const anchor = Math.max(0, Math.min(max, source.selection.anchor));
+  const head = Math.max(0, Math.min(max, source.selection.head));
+  try {
+    target.setSelection(TextSelection.create(target.doc, anchor, head));
+  } catch {
+    target.setSelection(TextSelection.near(target.doc.resolve(anchor)));
+  }
+  return target;
+}
+
+function wrapSelectionInListWithIndent(
+  state: EditorState,
+  kind: 'bullet' | 'ordered' | 'alpha' | 'task',
+  start = 1,
+  extraIndent = 0,
+  checkedDefault = false,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const targetType: NodeType = kind === 'ordered' || kind === 'alpha' ? S.nodes.ordered_list : S.nodes.bullet_list;
+  const targetAttrs = kind === 'alpha' ? { start, listType: 'alpha' } : kind === 'ordered' ? { start, listType: 'decimal' } : undefined;
+  const paraIndents: number[] = [];
+  state.doc.nodesBetween(state.selection.from, state.selection.to, (node) => {
+    if (node.type === S.nodes.paragraph) { paraIndents.push(clampIndent(node.attrs.indent)); return false; }
+    return node.isBlock;
+  });
+
+  let wrappedTr: Transaction | null = null;
+  if (!wrapInList(targetType, targetAttrs)(state, (tr) => { wrappedTr = tr; })) return false;
+  if (!dispatch || !wrappedTr) return true;
+
+  const stepsTr = appendSteps(state.tr, wrappedTr);
+  let curState = state.apply(stepsTr);
+
+  // Move any paragraph indent onto its enclosing list_item (never leave margin-left on <p> inside <li>)
+  let itemIdx = 0;
+  let movedIndent = 0;
+  const liUpdates: { liPos: number; liNode: PMNode; pPos: number; pNode: PMNode; indent: number }[] = [];
+  curState.doc.nodesBetween(curState.selection.from, curState.selection.to, (node, pos) => {
+    if (node.type === S.nodes.list_item) {
+      const pNode = node.firstChild?.type === S.nodes.paragraph ? node.firstChild : null;
+      const pIndent = paraIndents[itemIdx++] ?? (pNode ? clampIndent(pNode.attrs.indent) : 0);
+      const totalIndent = Math.min(MAX_INDENT, pIndent + extraIndent);
+      if (itemIdx === 1) movedIndent = totalIndent;
+      if (pNode) liUpdates.push({ liPos: pos, liNode: node, pPos: pos + 1, pNode, indent: totalIndent });
+      return false;
+    }
+    return node.isBlock;
+  });
+
+  for (const u of liUpdates) {
+    if (clampIndent(u.pNode.attrs.indent) > 0) {
+      stepsTr.setNodeMarkup(u.pPos, undefined, { ...u.pNode.attrs, indent: 0 });
+    }
+    const nextChecked = kind === 'task' ? checkedDefault : u.liNode.attrs.checked;
+    if (nextChecked !== u.liNode.attrs.checked || u.indent > 0) {
+      stepsTr.setNodeMarkup(u.liPos, undefined, { ...u.liNode.attrs, checked: nextChecked, indent: 0 });
+    }
+  }
+  curState = state.apply(stepsTr);
+
+  // If indented (via prior Tab or leading spaces) and immediately after a list, nest into that list cleanly
+  let adopted = false;
+  if (movedIndent > 0) {
+    let adoptTr: Transaction | null = null;
+    if (adoptIntoPrecedingList(curState, (tr) => { adoptTr = tr; }) && adoptTr) {
+      appendSteps(stepsTr, adoptTr);
+      adopted = true;
+      // Apply any remaining indent beyond the 1 level consumed by structural nesting
+      if (movedIndent > 1) {
+        const afterAdopt = state.apply(stepsTr);
+        const info = collectSelectedListItems(afterAdopt);
+        if (info) {
+          let off = info.listPos + 1;
+          for (let i = 0; i < info.listNode.childCount; i++) {
+            const it = info.listNode.child(i);
+            if (i >= info.firstIdx && i <= info.lastIdx) {
+              stepsTr.setNodeMarkup(off, undefined, { ...it.attrs, indent: movedIndent - 1 });
+            }
+            off += it.nodeSize;
+          }
+        }
+      }
+    }
+  }
+  if (!adopted) {
+    if (movedIndent > 0) {
+      const afterClear = state.apply(stepsTr);
+      const info = collectSelectedListItems(afterClear);
+      if (info) {
+        let off = info.listPos + 1;
+        for (let i = 0; i < info.listNode.childCount; i++) {
+          const it = info.listNode.child(i);
+          if (i >= info.firstIdx && i <= info.lastIdx) {
+            const want = liUpdates[i - info.firstIdx]?.indent ?? movedIndent;
+            if (want > 0) stepsTr.setNodeMarkup(off, undefined, { ...it.attrs, indent: want });
+          }
+          off += it.nodeSize;
+        }
+      }
+    } else {
+      // Same-type list immediately after a preceding list (e.g. typing `2. ` after `1. `, or `- ` after `- `) auto-joins
+      let joinTr: Transaction | null = null;
+      if (joinWithPrecedingSameList(curState, (tr) => { joinTr = tr; }) && joinTr) {
+        appendSteps(stepsTr, joinTr);
+      }
+    }
+  }
+  dispatch(closeHistory(stepsTr));
+  return true;
+}
+
+function adoptIntoPrecedingList(state: EditorState, dispatch?: (tr: Transaction) => void): boolean {
+  const info = collectSelectedListItems(state);
+  if (!info || info.firstIdx !== 0) return false;
+  const { listPos, listDepth, listNode, lastIdx, firstItemPos } = info;
+  if (clampIndent(listNode.child(0).attrs.indent) > 0) return false;
+  const { $from, $to } = state.selection;
+  const parentDepth = listDepth - 1;
+  const parentNode = $from.node(parentDepth);
+  const listIndexInParent = $from.index(parentDepth);
+  if (listIndexInParent === 0) return false;
+
+  const prevList = parentNode.child(listIndexInParent - 1);
+  if (!isListNode(prevList) || prevList.childCount === 0) return false;
+
+  const prevListPos = listPos - prevList.nodeSize;
+  const prevLi = prevList.lastChild!;
+  const adopted: PMNode[] = [];
+  for (let i = 0; i <= lastIdx; i++) {
+    const item = listNode.child(i);
+    adopted.push(clampIndent(item.attrs.indent) > 0 ? item.type.create({ ...item.attrs, indent: 0 }, item.content, item.marks) : item);
+  }
+  const remaining: PMNode[] = [];
+  for (let i = lastIdx + 1; i < listNode.childCount; i++) remaining.push(listNode.child(i));
+
+  const appendToExistingSub = prevLi.childCount > 1 && sameListKind(prevLi.lastChild!, listNode);
+  const prevLiChildren: PMNode[] = [];
+  for (let i = 0; i < prevLi.childCount; i++) {
+    if (appendToExistingSub && i === prevLi.childCount - 1) {
+      const sub = prevLi.child(i);
+      const mergedSub: PMNode[] = [];
+      sub.forEach((c) => mergedSub.push(c));
+      mergedSub.push(...adopted);
+      prevLiChildren.push(sub.type.create(sub.attrs, mergedSub));
+    } else {
+      prevLiChildren.push(prevLi.child(i));
+    }
+  }
+  if (!appendToExistingSub) {
+    const subAttrs = listNode.type === S.nodes.ordered_list ? { ...listNode.attrs, start: 1 } : null;
+    prevLiChildren.push(listNode.type.create(subAttrs, adopted));
+  }
+  const newPrevLi = prevLi.type.create(prevLi.attrs, prevLiChildren, prevLi.marks);
+
+  const prevListItems: PMNode[] = [];
+  for (let i = 0; i < prevList.childCount - 1; i++) prevListItems.push(prevList.child(i));
+  prevListItems.push(newPrevLi);
+
+  let replaceEnd = listPos + listNode.nodeSize;
+  const nextSibling = remaining.length === 0 && listIndexInParent + 1 < parentNode.childCount
+    ? parentNode.child(listIndexInParent + 1) : null;
+  if (nextSibling && sameListKind(prevList, nextSibling)) {
+    nextSibling.forEach((c) => prevListItems.push(c));
+    replaceEnd += nextSibling.nodeSize;
+  }
+
+  const replacement: PMNode[] = [prevList.type.create(prevList.attrs, prevListItems)];
+  if (remaining.length) replacement.push(listNode.type.create(listNode.attrs, remaining));
+
+  if (dispatch) {
+    const relFrom = $from.pos - firstItemPos;
+    const relTo = Math.min($to.pos, listPos + listNode.nodeSize - 1) - firstItemPos;
+    const newFirstItemPos = prevListPos + prevList.nodeSize - (appendToExistingSub ? 3 : 1);
+    const tr = state.tr.replaceWith(prevListPos, replaceEnd, replacement);
+    const maxPos = tr.doc.content.size;
+    const mappedFrom = Math.max(0, Math.min(maxPos, newFirstItemPos + relFrom));
+    const mappedTo = Math.max(mappedFrom, Math.min(maxPos, newFirstItemPos + Math.max(relFrom, relTo)));
+    try {
+      tr.setSelection(TextSelection.create(tr.doc, mappedFrom, mappedTo));
+    } catch {
+      tr.setSelection(TextSelection.near(tr.doc.resolve(mappedFrom)));
+    }
+    dispatch(closeHistory(tr));
+  }
+  return true;
+}
+
+export function toggleListCommand(kind: 'bullet' | 'ordered' | 'alpha' | 'task', start = 1): Command {
+  return (state, dispatch) => {
+    const info = collectSelectedListItems(state);
+    if (!info) return wrapSelectionInListWithIndent(state, kind, start, 0, false, dispatch);
+
+    const { listPos, listNode, firstIdx, lastIdx, firstItemPos } = info;
+    const curKind = listKindOf(listNode, listNode.child(firstIdx));
+    if (curKind === kind && (kind !== 'ordered' || listNode.attrs.start === start)) {
+      return liftListItemPreservingIndent(state, dispatch, true);
+    }
+
+    const targetType: NodeType = kind === 'ordered' || kind === 'alpha' ? S.nodes.ordered_list : S.nodes.bullet_list;
+    const targetAttrs = kind === 'alpha' ? { start, listType: 'alpha' } : kind === 'ordered' ? { start, listType: 'decimal' } : null;
+
+    if (dispatch) {
+      const { $from, $to } = state.selection;
+      const relFrom = $from.pos - firstItemPos;
+      const relTo = Math.min($to.pos, listPos + listNode.nodeSize - 1) - firstItemPos;
+      const before: PMNode[] = [], middle: PMNode[] = [], after: PMNode[] = [];
+      listNode.forEach((child, _off, idx) => {
+        if (idx < firstIdx) before.push(child);
+        else if (idx <= lastIdx) {
+          const checked = kind === 'task' ? (child.attrs.checked ?? false) : null;
+          middle.push(child.type.create({ ...child.attrs, checked }, child.content, child.marks));
+        } else after.push(child);
+      });
+      const nodes: PMNode[] = [];
+      let beforeSize = 0;
+      if (before.length) {
+        const b = listNode.type.create(listNode.attrs, before);
+        beforeSize = b.nodeSize;
+        nodes.push(b);
+      }
+      nodes.push(targetType.create(targetAttrs, middle));
+      if (after.length) nodes.push(listNode.type.create(listNode.attrs, after));
+
+      const tr = state.tr.replaceWith(listPos, listPos + listNode.nodeSize, Fragment.from(nodes));
+      const newFirstItemPos = listPos + beforeSize + 1;
+      const maxPos = tr.doc.content.size;
+      const mappedFrom = Math.max(0, Math.min(maxPos, newFirstItemPos + relFrom));
+      const mappedTo = Math.max(mappedFrom, Math.min(maxPos, newFirstItemPos + Math.max(relFrom, relTo)));
+      try {
+        tr.setSelection(TextSelection.create(tr.doc, mappedFrom, mappedTo));
+      } catch {
+        tr.setSelection(TextSelection.near(tr.doc.resolve(mappedFrom)));
+      }
+      dispatch(closeHistory(tr));
+    }
+    return true;
+  };
+}
 
 export const indentCommand: Command = (state, dispatch) => {
-  const li = findAncestor(state, 'list_item');
-  if (li) {
-    if (sinkListItem(S.nodes.list_item)(state, atomicDispatch(dispatch))) return true;
-    const next = Math.min(MAX_INDENT, clampIndent(li.node.attrs.indent) + 1);
-    if (next !== li.node.attrs.indent) dispatch?.(closeHistory(state.tr.setNodeMarkup(li.pos, undefined, { ...li.node.attrs, indent: next })));
+  const info = collectSelectedListItems(state);
+  if (info) {
+    // 1. Structural nesting ONLY when current item and previous sibling are at the same manual indent level
+    // (prevents jumping 0->3 into a deeper sibling or backwards 2->1 into a shallower sibling)
+    const canSinkIntoPrev = info.firstIdx > 0
+      && clampIndent(info.listNode.child(info.firstIdx - 1).attrs.indent) === clampIndent(info.listNode.child(info.firstIdx).attrs.indent);
+    if (canSinkIntoPrev && sinkListItem(S.nodes.list_item)(state, dispatch ? (tr) => {
+      const next = state.apply(tr);
+      const { from, to } = next.selection;
+      const seen = new Set<number>();
+      next.doc.nodesBetween(from, to, (node, pos) => {
+        if (node.type === S.nodes.list_item && clampIndent(node.attrs.indent) > 0 && !seen.has(pos)) {
+          const $p = next.doc.resolve(pos);
+          let hasParentLi = false;
+          for (let d = $p.depth; d > 0; d--) if ($p.node(d).type === S.nodes.list_item) { hasParentLi = true; break; }
+          if (hasParentLi) {
+            seen.add(pos);
+            tr.setNodeMarkup(pos, undefined, { ...node.attrs, indent: 0 });
+          }
+        }
+      });
+      dispatch(closeHistory(tr));
+    } : undefined)) return true;
+
+    // 2. Cross-list adoption (e.g. pressing Tab on `- sub` right after `1. parent`)
+    if (adoptIntoPrecedingList(state, dispatch)) return true;
+
+    // 3. Fallback: independent visual indent across all selected items in the list
+    const { listPos, listNode, firstIdx, lastIdx } = info;
+    if (dispatch) {
+      const tr = state.tr;
+      let offset = listPos + 1;
+      let changed = false;
+      for (let i = 0; i < listNode.childCount; i++) {
+        const item = listNode.child(i);
+        if (i >= firstIdx && i <= lastIdx) {
+          const next = Math.min(MAX_INDENT, clampIndent(item.attrs.indent) + 1);
+          if (next !== item.attrs.indent) { tr.setNodeMarkup(offset, undefined, { ...item.attrs, indent: next }); changed = true; }
+        }
+        offset += item.nodeSize;
+      }
+      if (changed) dispatch(closeHistory(tr));
+    }
     return true;
   }
-  const para = findAncestor(state, 'paragraph');
-  if (!para) return false;
-  const next = Math.min(MAX_INDENT, clampIndent(para.node.attrs.indent) + 1);
-  if (next !== para.node.attrs.indent) dispatch?.(closeHistory(state.tr.setNodeMarkup(para.pos, undefined, { ...para.node.attrs, indent: next })));
+
+  // Paragraphs outside lists: indent all paragraphs intersecting selection
+  const targets: { pos: number; node: PMNode }[] = [];
+  const { from, to } = state.selection;
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.type === S.nodes.paragraph) { targets.push({ pos, node }); return false; }
+    return node.isBlock;
+  });
+  if (!targets.length) return false;
+  if (dispatch) {
+    const tr = state.tr;
+    let changed = false;
+    for (const { pos, node } of targets) {
+      const next = Math.min(MAX_INDENT, clampIndent(node.attrs.indent) + 1);
+      if (next !== node.attrs.indent) { tr.setNodeMarkup(pos, undefined, { ...node.attrs, indent: next }); changed = true; }
+    }
+    if (changed) dispatch(closeHistory(tr));
+  }
   return true;
 };
 
 export const outdentCommand: Command = (state, dispatch) => {
-  const li = findAncestor(state, 'list_item');
-  if (li) {
-    const cur = clampIndent(li.node.attrs.indent);
-    if (cur > 0) {
-      dispatch?.(closeHistory(state.tr.setNodeMarkup(li.pos, undefined, { ...li.node.attrs, indent: cur - 1 })));
+  const info = collectSelectedListItems(state);
+  if (info) {
+    const { listPos, listNode, firstIdx, lastIdx } = info;
+    let hasIndent = false;
+    for (let i = firstIdx; i <= lastIdx; i++) if (clampIndent(listNode.child(i).attrs.indent) > 0) hasIndent = true;
+    if (hasIndent) {
+      if (dispatch) {
+        const tr = state.tr;
+        let offset = listPos + 1;
+        for (let i = 0; i < listNode.childCount; i++) {
+          const item = listNode.child(i);
+          if (i >= firstIdx && i <= lastIdx) {
+            const cur = clampIndent(item.attrs.indent);
+            if (cur > 0) tr.setNodeMarkup(offset, undefined, { ...item.attrs, indent: cur - 1 });
+          }
+          offset += item.nodeSize;
+        }
+        dispatch(closeHistory(tr));
+      }
       return true;
     }
-    return liftListItem(S.nodes.list_item)(state, atomicDispatch(dispatch));
+    return liftListItemPreservingIndent(state, dispatch);
   }
-  const para = findAncestor(state, 'paragraph');
-  if (para && clampIndent(para.node.attrs.indent) > 0) {
-    dispatch?.(closeHistory(state.tr.setNodeMarkup(para.pos, undefined, { ...para.node.attrs, indent: clampIndent(para.node.attrs.indent) - 1 })));
-    return true;
+
+  const targets: { pos: number; node: PMNode }[] = [];
+  const { from, to } = state.selection;
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.type === S.nodes.paragraph && clampIndent(node.attrs.indent) > 0) { targets.push({ pos, node }); return false; }
+    return node.isBlock;
+  });
+  if (!targets.length) return false;
+  if (dispatch) {
+    const tr = state.tr;
+    for (const { pos, node } of targets) {
+      tr.setNodeMarkup(pos, undefined, { ...node.attrs, indent: clampIndent(node.attrs.indent) - 1 });
+    }
+    dispatch(closeHistory(tr));
   }
-  return false;
+  return true;
 };
 
 export const listEnterCommand: Command = (state, dispatch) => {
@@ -65,7 +476,7 @@ export const listEnterCommand: Command = (state, dispatch) => {
       dispatch?.(state.tr.setNodeMarkup(li.pos, undefined, { ...li.node.attrs, indent: cur - 1 }));
       return true;
     }
-    return liftListItem(S.nodes.list_item)(state, dispatch);
+    return liftListItemPreservingIndent(state, dispatch);
   }
   const indent = clampIndent(li.node.attrs.indent), wasTask = li.node.attrs.checked !== null;
   return splitListItem(S.nodes.list_item)(state, dispatch ? (tr) => {
@@ -77,40 +488,97 @@ export const listEnterCommand: Command = (state, dispatch) => {
 
 export const listBackspaceCommand: Command = (state, dispatch) => {
   if (!state.selection.empty || state.selection.$from.parentOffset !== 0) return false;
+  const { $from } = state.selection;
   const li = findAncestor(state, 'list_item');
-  if (li && li.node.childCount === 1 && li.node.firstChild?.content.size === 0) {
+  if (li) {
+    // Only intercept Backspace at start of the FIRST child block inside list_item
+    if ($from.index(li.depth) !== 0) return false;
     const indent = clampIndent(li.node.attrs.indent);
-    return liftListItem(S.nodes.list_item)(state, dispatch ? (tr) => {
-      if (indent > 0) {
-        const p = findAncestor(state.apply(tr), 'paragraph');
-        if (p) tr.setNodeMarkup(p.pos, undefined, { ...p.node.attrs, indent });
-      }
-      dispatch(tr);
-    } : undefined);
+    // Empty item: unlist preserving indent on paragraph (or lift out of nested list preserving parent indent)
+    if (li.node.childCount === 1 && li.node.firstChild?.content.size === 0) {
+      return liftListItemPreservingIndent(state, dispatch, true);
+    }
+    // Non-empty item with manual indent: reduce indent by 1 step
+    if (indent > 0) {
+      dispatch?.(closeHistory(state.tr.setNodeMarkup(li.pos, undefined, { ...li.node.attrs, indent: indent - 1 })));
+      return true;
+    }
+    // Nested non-empty item: outdent 1 level cleanly
+    let hasParentLi = false;
+    for (let d = li.depth - 1; d > 0; d--) if ($from.node(d).type === S.nodes.list_item) { hasParentLi = true; break; }
+    if (hasParentLi) return liftListItemPreservingIndent(state, dispatch);
+    // First item of a top-level list: unwrap to plain paragraph instead of merging into heading above
+    const listDepth = li.depth - 1;
+    if (listDepth >= 1 && $from.index(listDepth) === 0) return liftListItem(S.nodes.list_item)(state, dispatch);
+    return false;
   }
   const para = findAncestor(state, 'paragraph');
   if (para && clampIndent(para.node.attrs.indent) > 0) {
-    dispatch?.(state.tr.setNodeMarkup(para.pos, undefined, { ...para.node.attrs, indent: clampIndent(para.node.attrs.indent) - 1 }));
+    dispatch?.(closeHistory(state.tr.setNodeMarkup(para.pos, undefined, { ...para.node.attrs, indent: clampIndent(para.node.attrs.indent) - 1 })));
     return true;
   }
   return false;
 };
+
+function listInputRule(regex: RegExp, kind: 'bullet' | 'ordered' | 'alpha' | 'task', getStart?: (m: RegExpMatchArray) => number) {
+  return new InputRule(regex, (state, m, start, end) => {
+    const leadingSpaces = (m[0].match(/^([ \t]*)/)?.[1] || '').replace(/\t/g, '  ').length;
+    const extraIndent = Math.floor(leadingSpaces / 2);
+    const delTr = state.tr.delete(start, end);
+    const nextState = state.apply(delTr);
+    const li = findAncestor(nextState, 'list_item');
+    // Inside an existing list item: convert list type in place when kind differs (never double-nest markers like `1. • `)
+    if (li) {
+      if (nextState.selection.$from.index(li.depth) !== 0) return null;
+      const curInfo = collectSelectedListItems(nextState);
+      if (!curInfo) return null;
+      const curKind = listKindOf(curInfo.listNode, curInfo.listNode.child(curInfo.firstIdx));
+      const nextStart = getStart ? getStart(m) : 1;
+      if (curKind === kind && (kind !== 'ordered' || curInfo.listNode.attrs.start === nextStart)) return null;
+      let resultTr: Transaction | null = null;
+      const ok = toggleListCommand(kind, nextStart)(nextState, (tr) => { resultTr = tr; });
+      if (!ok || !resultTr) return null;
+      return appendSteps(delTr, resultTr);
+    }
+    const nextStart = getStart ? getStart(m) : 1;
+    const checkedDefault = kind === 'task' && (m[1] || '').toLowerCase() === 'x';
+    let wrapped: Transaction | null = null;
+    wrapSelectionInListWithIndent(nextState, kind, nextStart, extraIndent, checkedDefault, (tr) => { wrapped = tr; });
+    if (!wrapped) return null;
+    return appendSteps(delTr, wrapped);
+  });
+}
 
 function buildInputRules() {
   return inputRules({
     rules: [
       textblockTypeInputRule(/^(#{1,6})\s$/, S.nodes.heading, (m) => ({ level: m[1].length })),
       wrappingInputRule(/^\s*>\s$/, S.nodes.blockquote),
-      wrappingInputRule(/^\s*([-+*])\s$/, S.nodes.bullet_list),
-      wrappingInputRule(/^(\d+)\.\s$/, S.nodes.ordered_list, (m) => ({ start: Number(m[1]), listType: 'decimal' })),
-      wrappingInputRule(/^a\.\s$/, S.nodes.ordered_list, () => ({ start: 1, listType: 'alpha' })),
-      new InputRule(/^\s*-\s\[([ xX])\]\s$/, (state, m, start, end) => {
-        const tr = state.tr.delete(start, end);
-        const $p = tr.doc.resolve(start);
-        const list = S.nodes.bullet_list.create(null, S.nodes.list_item.create({ indent: 0, checked: m[1].toLowerCase() === 'x' }, S.nodes.paragraph.create()));
-        tr.replaceRangeWith($p.before(), $p.after(), list);
-        return tr.setSelection(TextSelection.near(tr.doc.resolve($p.before() + 3)));
+      listInputRule(/^\s*-\s\[([ xX])\]\s$/, 'task'),
+      new InputRule(/^\[([ xX])\]\s$/, (state, m, start, end) => {
+        const li = findAncestor(state, 'list_item');
+        if (!li || state.selection.$from.index(li.depth) !== 0) return null;
+        const checked = m[1].toLowerCase() === 'x';
+        const delTr = state.tr.delete(start, end);
+        const nextState = state.apply(delTr);
+        const info = collectSelectedListItems(nextState);
+        if (!info) return null;
+        if (info.listNode.type === S.nodes.bullet_list) {
+          const curLi = findAncestor(nextState, 'list_item');
+          return curLi ? delTr.setNodeMarkup(curLi.pos, undefined, { ...curLi.node.attrs, checked }) : null;
+        }
+        let converted: Transaction | null = null;
+        toggleListCommand('task')(nextState, (tr) => { converted = tr; });
+        if (!converted) return null;
+        let combined = delTr;
+        for (const step of (converted as Transaction).steps) combined = combined.step(step);
+        const curLi = findAncestor(state.apply(combined), 'list_item');
+        if (curLi) combined.setNodeMarkup(curLi.pos, undefined, { ...curLi.node.attrs, checked });
+        return combined;
       }),
+      listInputRule(/^\s*([-+*])\s$/, 'bullet'),
+      listInputRule(/^\s*(\d+)\.\s$/, 'ordered', (m) => Math.max(1, Number(m[1]) || 1)),
+      listInputRule(/^\s*a\.\s$/, 'alpha'),
       new InputRule(/^```([A-Za-z0-9_+-]*)\s$/, (state, m, start, end) => {
         const lang = m[1] || '', $p = state.doc.resolve(start);
         const node = lang.toLowerCase() === 'mermaid'
@@ -250,10 +718,12 @@ export function inspectToolbarState(state: EditorState) {
   const stored = state.storedMarks || $from.marks();
   const has = (m: MarkType) => (empty ? !!m.isInSet(stored) : state.doc.rangeHasMark(from, to, m));
   const styleMark = S.marks.textStyle.isInSet(stored) || (!empty ? state.doc.nodeAt(from)?.marks.find((m) => m.type === S.marks.textStyle) : undefined);
+  const listInfo = collectSelectedListItems(state);
+  const list = listInfo ? listKindOf(listInfo.listNode, listInfo.listNode.child(listInfo.firstIdx)) : '';
   return {
     heading: $from.parent.type.name === 'heading' ? `h${$from.parent.attrs.level}` : 'paragraph',
     fontFamily: (styleMark?.attrs.fontFamily as string) || '',
-    bold: has(S.marks.strong), italic: has(S.marks.em), strike: has(S.marks.strike), inTable: isInTable(state),
+    bold: has(S.marks.strong), italic: has(S.marks.em), strike: has(S.marks.strike), list, inTable: isInTable(state),
   };
 }
 
@@ -262,9 +732,8 @@ const CALLOUT_TITLES: Record<string, string> = { NOTE: '说明', TIP: '技巧', 
 const SIMPLE_COMMANDS: Record<string, Command> = {
   undo, redo, bold: toggleMark(S.marks.strong), italic: toggleMark(S.marks.em), strike: toggleMark(S.marks.strike),
   inlinecode: toggleMark(S.marks.code), mark: toggleMark(S.marks.mark), sub: toggleMark(S.marks.sub), sup: toggleMark(S.marks.sup),
-  paragraph: setBlockType(S.nodes.paragraph), bullet: wrapInList(S.nodes.bullet_list),
-  ordered: wrapInList(S.nodes.ordered_list, { start: 1, listType: 'decimal' }),
-  alpha: wrapInList(S.nodes.ordered_list, { start: 1, listType: 'alpha' }),
+  paragraph: setBlockType(S.nodes.paragraph), bullet: toggleListCommand('bullet'),
+  ordered: toggleListCommand('ordered'), alpha: toggleListCommand('alpha'), task: toggleListCommand('task'),
   quote: wrapIn(S.nodes.blockquote), indent: indentCommand, outdent: outdentCommand,
   'table-row-before': addRowBefore, 'table-row-after': addRowAfter, 'table-row-del': deleteRow,
   'table-col-before': addColumnBefore, 'table-col-after': addColumnAfter, 'table-col-del': deleteColumn,
@@ -273,7 +742,6 @@ const SIMPLE_COMMANDS: Record<string, Command> = {
 };
 
 const NODE_INSERTS: Record<string, () => PMNode> = {
-  task: () => S.nodes.bullet_list.create(null, S.nodes.list_item.create({ indent: 0, checked: false }, S.nodes.paragraph.create())),
   rule: () => S.nodes.horizontal_rule.create(),
   code: () => S.nodes.code_block.create({ language: '', foldId: '' }),
   mermaid: () => S.nodes.flow_block.create({ content: 'graph LR\n  A[记录] --> B[整理]\n  B --> C[回看]' }),
@@ -293,7 +761,22 @@ export function executeEditorCommand(
   const dispatch = (tr: Transaction) => view.dispatch(tr.scrollIntoView());
 
   if (SIMPLE_COMMANDS[id]) return SIMPLE_COMMANDS[id](state, dispatch);
-  if (/^h[1-6]$/.test(id)) return setBlockType(S.nodes.heading, { level: Number(id[1]) })(state, dispatch);
+  if (/^h[1-6]$/.test(id)) {
+    const level = Number(id[1]);
+    if (findAncestor(state, 'list_item')) {
+      let lifted: Transaction | null = null;
+      if (liftListItem(S.nodes.list_item)(state, (tr) => { lifted = tr; }) && lifted) {
+        const afterLift = state.apply(lifted);
+        let headingTr: Transaction | null = null;
+        if (setBlockType(S.nodes.heading, { level })(afterLift, (tr) => { headingTr = tr; }) && headingTr) {
+          const combined = appendSteps(appendSteps(state.tr, lifted), headingTr);
+          dispatch(closeHistory(combined));
+          return true;
+        }
+      }
+    }
+    return setBlockType(S.nodes.heading, { level })(state, dispatch);
+  }
   if (NODE_INSERTS[id]) { dispatch(state.tr.replaceSelectionWith(NODE_INSERTS[id]())); return true; }
   if (id.startsWith('callout-')) {
     const type = id.slice(8).toUpperCase();
@@ -413,12 +896,12 @@ export function buildEditorPlugins(options: {
       'Mod-Shift-`': toggleMark(S.marks.code), 'Ctrl-Shift-`': toggleMark(S.marks.strike),
       'Mod-k': fire('link'), 'Mod-Ctrl-i': fire('image'), 'Mod-0': setBlockType(S.nodes.paragraph), ...headings,
       'Mod-Alt-c': fire('code'), 'Mod-Alt-b': fire('math'), 'Mod-Alt-t': fire('table'),
-      'Mod-Alt-q': wrapIn(S.nodes.blockquote), 'Mod-Alt-o': wrapInList(S.nodes.ordered_list, { start: 1, listType: 'decimal' }),
-      'Mod-Alt-u': wrapInList(S.nodes.bullet_list),
+      'Mod-Alt-q': wrapIn(S.nodes.blockquote), 'Mod-Alt-o': toggleListCommand('ordered'),
+      'Mod-Alt-u': toggleListCommand('bullet'),
       'Shift-Enter': chainCommands(exitCode, (s, d) => { d?.(s.tr.replaceSelectionWith(S.nodes.hard_break.create()).scrollIntoView()); return true; }),
       Enter: listEnterCommand, Backspace: listBackspaceCommand,
       Tab: chainCommands(goToNextCell(1), indentCommand), 'Shift-Tab': chainCommands(goToNextCell(-1), outdentCommand),
-      'Mod-[': lift,
+      'Mod-]': indentCommand, 'Mod-[': outdentCommand,
     }),
     keymap(baseKeymap),
     dropCursor({ color: 'var(--accent)', width: 2 }),
