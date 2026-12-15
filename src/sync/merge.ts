@@ -142,9 +142,22 @@ export async function mergeWorkspaces(
     if (existing && documentEqual(existing, expected)) documents.delete(id);
   }
   for (const value of documents.values()) preserveBook(value.bookId);
-  // Keep local order, append remote additions, then deterministic recovered/conflict IDs.
   for (const book of books.values()) {
-    for (const original of [local.books.get(book.id), remote.books.get(book.id)]) {
+    const positions = new Map(base.books.get(book.id)?.documents.map(({ id }, i) => [id, i] as const));
+    const reordered = (source?: Notebook) => {
+      let previous = -1;
+      for (const { id } of source?.documents ?? []) {
+        if (documents.get(id)?.bookId !== book.id) continue;
+        // New and moved-in documents normally append. Placing one before an old item is a reorder.
+        const position = positions.get(id) ?? Infinity;
+        if (position < previous) return true;
+        previous = position;
+      }
+      return false;
+    };
+    const l = local.books.get(book.id), r = remote.books.get(book.id);
+    // Local order wins on first sync and concurrent reorders.
+    for (const original of reordered(r) && !reordered(l) ? [r, l] : [l, r]) {
       for (const { id } of original?.documents ?? []) {
         const value = documents.get(id);
         if (value?.bookId !== book.id) continue;

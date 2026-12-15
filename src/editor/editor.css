@@ -285,10 +285,13 @@
 .editor-slash-categories button { padding: 3px 8px; border-radius: 999px; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .editor-slash-categories button.active { background: var(--accent-wash); color: var(--accent-text); font-weight: 600; }
 .editor-slash-results { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-.editor-slash-item { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 7px; font-size: 12.5px; text-align: left; }
-.editor-slash-item:hover, .editor-slash-item.active { background: var(--accent-wash); color: var(--accent-text); }
-.editor-slash-symbol { width: 24px; height: 24px; border-radius: 6px; background: var(--soft); display: grid; place-items: center; font-size: 11px; font-weight: 600; }
-.editor-slash-item small { margin-left: auto; font-size: 11px; color: var(--muted); font-family: monospace; }
+.editor-slash-group { padding: 6px 9px 2px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.editor-slash-item { width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 7px; font-size: 12.5px; text-align: left; }
+.editor-slash-item.is-selected { background: var(--accent-wash); color: var(--accent-text); }
+.editor-slash-symbol { width: 24px; height: 24px; border-radius: 6px; background: var(--soft); display: grid; place-items: center; font-size: 11px; font-weight: 600; flex: none; }
+.editor-slash-item small, .editor-slash-item kbd { margin-left: auto; font-size: 11px; color: var(--muted); font-family: monospace; }
+.editor-slash-footer { display: flex; gap: 12px; padding-top: 6px; margin-top: 6px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+.editor-slash-footer kbd { margin-right: 3px; font-family: monospace; }
 .editor-slash-empty { padding: 18px; text-align: center; font-size: 12px; color: var(--muted); }
 
 .editor-dialog-backdrop {

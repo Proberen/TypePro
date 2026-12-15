@@ -86,6 +86,7 @@ export type VaultOp =
   | { op: "deleteNotebook"; notebookId: string }
   | { op: "createDocument"; notebookId: string; id: string; title: string; markdown: string; updatedAt: string }
   | { op: "moveDocument"; fromNotebookId: string; toNotebookId: string; documentId: string }
+  | { op: "reorderDocument"; notebookId: string; documentId: string; targetId: string; after: boolean }
   | { op: "deleteDocument"; notebookId: string; documentId: string }
   | { op: "savePlugins"; plugins: InstalledPlugin[]; extensions?: ExtensionState | null }
   | { op: "saveExtensions"; extensions?: ExtensionState | null }

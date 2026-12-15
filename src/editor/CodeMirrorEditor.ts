@@ -3,7 +3,7 @@ import { EditorView, drawSelection, highlightActiveLine, highlightActiveLineGutt
 import { redo, undo } from '@codemirror/commands';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
-import { createCodeEditorState, formattedCodeTransaction } from './code-editor-state';
+import { codeBlockExitKeys, codeHighlights, type codeSearchHits, createCodeEditorState, formattedCodeTransaction, replaceMatchesTransaction, setCodeHits } from './code-editor-state';
 import './code-editor.css';
 
 export interface CodeEditorOptions {
@@ -15,6 +15,7 @@ export interface CodeEditorOptions {
   placeholder?: string;
   onScroll?: () => void;
   onChange?: (value: string) => void;
+  onExit?: (side: -1 | 1) => boolean;
   onFormatError?: (message: string) => void;
   onFormatStateChange?: (pending: boolean) => void;
 }
@@ -23,6 +24,7 @@ export interface CodeEditorHandle {
   setValue(value: string): void;
   setLanguage(language: string): void;
   setReadOnly(readOnly: boolean): void;
+  highlight(hits: ReturnType<typeof codeSearchHits>): void;
   focus(): void;
   format(): Promise<boolean>;
   undo(): boolean;
@@ -30,6 +32,7 @@ export interface CodeEditorHandle {
   getScrollRatio(): number;
   selectRange(from: number, to: number, scrollIntoView?: boolean): void;
   replaceRange(from: number, to: number, insert: string, selectInserted?: boolean): void;
+  replaceMatches(matches: { from: number; to: number }[], insert: string): void;
   getSelection(): string;
   getSelectionRange(): { from: number; to: number };
   insertText(text: string): void;
@@ -109,6 +112,7 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
     syntaxHighlighting(highlight),
     EditorView.contentAttributes.of({ 'aria-label': options.ariaLabel || '代码编辑器', spellcheck: 'false', autocorrect: 'off', autocapitalize: 'off' }),
     EditorView.editorAttributes.of({ class: 'typepro-code-editor' }),
+    options.onExit ? [codeBlockExitKeys(options.onExit), codeHighlights] : [],
     EditorView.domEventHandlers({ keydown(event) {
       if (readOnly || event.code !== 'KeyF' || !event.altKey || !event.shiftKey || event.metaKey || event.ctrlKey || event.isComposing) return false;
       event.preventDefault(); void handle.format(); return true;
@@ -157,6 +161,12 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
       view.dispatch({ effects: readOnlySlot.reconfigure(readOnlyExt(next)) });
     },
     focus() { if (!disposed) view.focus(); },
+    highlight(hits) {
+      if (disposed) return;
+      const active = hits.find(hit => hit.current);
+      const effects = [setCodeHits.of(hits)];
+      view.dispatch({ effects: active ? [...effects, EditorView.scrollIntoView(active.from, { y: 'nearest' })] : effects });
+    },
     async format() {
       if (disposed || view.composing || formatting) return false;
       const request = ++formatRequest, version = revision, currentLanguage = language, original = handle.getValue();
@@ -188,6 +198,9 @@ export function mountCodeEditor(host: HTMLElement, options: CodeEditorOptions): 
         selection: { anchor, head },
         effects: scrollIntoView ? EditorView.scrollIntoView(anchor, { y: 'center' }) : undefined,
       });
+    },
+    replaceMatches(matches, insert) {
+      if (!disposed && !readOnly && matches.length) view.dispatch(replaceMatchesTransaction(view.state, matches, insert));
     },
     replaceRange(from, to, insert, selectInserted = false) {
       if (disposed) return;

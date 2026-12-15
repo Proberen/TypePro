@@ -6,7 +6,7 @@ import { InputRule, inputRules, textblockTypeInputRule, wrappingInputRule } from
 import { keymap } from 'prosemirror-keymap';
 import { liftListItem, sinkListItem, splitListItem, wrapInList } from 'prosemirror-schema-list';
 import { Fragment, type MarkType, type Node as PMNode, type NodeType } from 'prosemirror-model';
-import { NodeSelection, Plugin, PluginKey, TextSelection, type Command, type EditorState, type Transaction } from 'prosemirror-state';
+import { EditorState, NodeSelection, Plugin, PluginKey, Selection, TextSelection, type Command, type Transaction } from 'prosemirror-state';
 import { CellSelection, TableMap, addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, deleteColumn, deleteRow, deleteTable, goToNextCell, isInTable, tableEditing } from 'prosemirror-tables';
 import { Decoration, DecorationSet, type EditorView } from 'prosemirror-view';
 import { parseMarkdown } from './markdown.ts';
@@ -478,10 +478,12 @@ export const listEnterCommand: Command = (state, dispatch) => {
     }
     return liftListItemPreservingIndent(state, dispatch);
   }
-  const indent = clampIndent(li.node.attrs.indent), wasTask = li.node.attrs.checked !== null;
-  return splitListItem(S.nodes.list_item)(state, dispatch ? (tr) => {
-    const nextLi = findAncestor(state.apply(tr), 'list_item');
-    if (nextLi && (indent > 0 || wasTask)) tr.setNodeMarkup(nextLi.pos, undefined, { indent, checked: wasTask ? false : null });
+  const { $from } = state.selection;
+  const { checked } = li.node.attrs;
+  const atStart = $from.index(li.depth) === 0 && $from.parentOffset === 0;
+  const next = { ...li.node.attrs, checked: checked === null || atStart ? checked : false };
+  return splitListItem(S.nodes.list_item, next)(state, dispatch ? (tr) => {
+    if (atStart && checked) tr.setNodeMarkup(li.pos, undefined, { ...li.node.attrs, checked: false });
     dispatch(tr);
   } : undefined);
 };
@@ -513,11 +515,24 @@ export const listBackspaceCommand: Command = (state, dispatch) => {
     return false;
   }
   const para = findAncestor(state, 'paragraph');
-  if (para && clampIndent(para.node.attrs.indent) > 0) {
+  if (!para) return false;
+  if (clampIndent(para.node.attrs.indent) > 0) {
     dispatch?.(closeHistory(state.tr.setNodeMarkup(para.pos, undefined, { ...para.node.attrs, indent: clampIndent(para.node.attrs.indent) - 1 })));
     return true;
   }
-  return false;
+  // Default joinBackward would wrap the empty paragraph back into a list item.
+  if (para.node.content.size) return false;
+  const prev = state.doc.resolve(para.pos).nodeBefore;
+  if (!prev || !isListNode(prev)) return false;
+  if (dispatch) {
+    const tr = state.tr.delete(para.pos, $from.after());
+    const $cut = tr.doc.resolve(para.pos);
+    tr.setSelection(Selection.near($cut, -1));
+    // Lifting a middle item splits the list into two with identical attributes.
+    if ($cut.nodeAfter?.sameMarkup(prev)) tr.join(para.pos);
+    dispatch(closeHistory(tr).scrollIntoView());
+  }
+  return true;
 };
 
 function listInputRule(regex: RegExp, kind: 'bullet' | 'ordered' | 'alpha' | 'task', getStart?: (m: RegExpMatchArray) => number) {
@@ -549,9 +564,25 @@ function listInputRule(regex: RegExp, kind: 'bullet' | 'ordered' | 'alpha' | 'ta
   });
 }
 
+function inlineInputRule(pattern: RegExp, mark: MarkType) {
+  return new InputRule(pattern, (state, match, start, end) => {
+    const { $from, empty } = state.selection;
+    if (!empty || !$from.parent.type.allowsMarkType(mark) || state.storedMarks?.length) return null;
+    // Inside an unfinished code span, stars belong to the code.
+    if (mark !== S.marks.code && (($from.nodeBefore?.text?.match(/(?<!\\)`+/g)?.length ?? 0) % 2)) return null;
+    const content = state.doc.slice(start, end).content;
+    if (content.childCount !== 1 || !content.firstChild?.isText || content.firstChild.marks.length) return null;
+    const tr = state.tr.replaceWith(start, end, S.text(match[1], [mark.create()]));
+    return tr.setSelection(TextSelection.create(tr.doc, start + match[1].length)).setStoredMarks([]);
+  });
+}
+
 function buildInputRules() {
   return inputRules({
     rules: [
+      inlineInputRule(/(?<![\\*])\*\*(?!\s)([^*\n\uFFFC]+?)(?<![\\\s])\*\*$/, S.marks.strong),
+      inlineInputRule(/(?<![\\*])\*(?!\s)([^*\n\uFFFC]+?)(?<![\\\s])\*$/, S.marks.em),
+      inlineInputRule(/(?<![\\`])`([^`\n\uFFFC]+)`$/, S.marks.code),
       textblockTypeInputRule(/^(#{1,6})\s$/, S.nodes.heading, (m) => ({ level: m[1].length })),
       wrappingInputRule(/^\s*>\s$/, S.nodes.blockquote),
       listInputRule(/^\s*-\s\[([ xX])\]\s$/, 'task'),
@@ -589,8 +620,12 @@ function buildInputRules() {
       }),
       new InputRule(/^(?:---|___|\*\*\*)\s$/, (state, _m, start, end) => {
         const $p = state.doc.resolve(start);
-        return state.tr.replaceWith($p.before(), end, [S.nodes.horizontal_rule.create(), S.nodes.paragraph.create()])
-          .setSelection(TextSelection.near(state.doc.resolve($p.before() + 2)));
+        if (!$p.parent.isTextblock || !$p.sameParent(state.doc.resolve(end))) return null;
+        const index = $p.index(-1);
+        if (!$p.node(-1).canReplaceWith(index, index, S.nodes.horizontal_rule)) return null;
+        const tail = $p.parent.content.cut(end - $p.start());
+        const tr = state.tr.replaceWith($p.before(), $p.after(), [S.nodes.horizontal_rule.create(), S.nodes.paragraph.create(null, tail)]);
+        return tr.setSelection(TextSelection.create(tr.doc, $p.before() + 2));
       }),
       new InputRule(/^\$\$\s$/, (state, _m, start, end) =>
         state.tr.replaceRangeWith(state.doc.resolve(start).before(), end, S.nodes.math_block.create({ content: '' }))),
@@ -598,44 +633,78 @@ function buildInputRules() {
   });
 }
 
-export interface FindState { query: string; caseSensitive: boolean; index: number; matches: { from: number; to: number }[] }
+export interface FindState { query: string; caseSensitive: boolean; index: number; matches: { from: number; to: number }[]; decorations: DecorationSet }
 export const findPluginKey = new PluginKey<FindState>('tp-find');
 
-export function computeMatches(doc: PMNode, query: string, caseSensitive: boolean): { from: number; to: number }[] {
+export function computeMatches(source: string | PMNode, query: string, caseSensitive: boolean): FindState['matches'] {
   if (!query) return [];
-  const needle = caseSensitive ? query : query.toLowerCase();
-  const matches: { from: number; to: number }[] = [];
-  doc.descendants((node, pos) => {
-    if (!node.isText || !node.text) return;
-    const hay = caseSensitive ? node.text : node.text.toLowerCase();
-    for (let i = hay.indexOf(needle); i !== -1; i = hay.indexOf(needle, i + Math.max(1, needle.length))) {
-      matches.push({ from: pos + i, to: pos + i + query.length });
+  // Match against the original UTF-16 string. Lowercasing can change its length (e.g. İ).
+  const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
+  const matches: FindState['matches'] = [];
+  const scan = (text: string, offset: number) => {
+    for (const m of text.matchAll(pattern)) {
+      const from = offset + m.index!;
+      matches.push({ from, to: from + m[0].length });
     }
-  });
+  };
+  if (typeof source === 'string') scan(source, 0);
+  else {
+    // Only mark changes have contiguous text positions. Atoms and block boundaries leave gaps.
+    let text = '', start = 0;
+    source.descendants((node, pos) => {
+      if (!node.isText) return;
+      if (pos !== start + text.length) {
+        if (text) scan(text, start);
+        start = pos;
+        text = '';
+      }
+      text += node.text!;
+    });
+    if (text) scan(text, start);
+  }
   return matches;
+}
+
+export function nextMatchIndex(matches: FindState['matches'], end: number) {
+  return Math.max(0, matches.findIndex(hit => hit.from >= end));
+}
+
+export function replaceFindMatches(state: EditorState, replacement: string, all: boolean) {
+  const fs = findPluginKey.getState(state);
+  if (!fs?.matches.length) return null;
+  const tr = closeHistory(state.tr);
+  if (all) {
+    for (let i = fs.matches.length - 1; i >= 0; i--) {
+      const { from, to } = fs.matches[i];
+      tr.insertText(replacement, from, to);
+    }
+    return tr.setMeta(findPluginKey, { index: 0 });
+  }
+  const { from, to } = fs.matches[fs.index];
+  return tr.insertText(replacement, from, to).setMeta(findPluginKey, { resumeAt: from + replacement.length });
 }
 
 function buildFindPlugin() {
   return new Plugin<FindState>({
     key: findPluginKey,
     state: {
-      init: () => ({ query: '', caseSensitive: false, index: 0, matches: [] }),
+      init: () => ({ query: '', caseSensitive: false, index: 0, matches: [], decorations: DecorationSet.empty }),
       apply(tr, prev, _old, newState) {
-        const meta = tr.getMeta(findPluginKey) as Partial<FindState> | undefined;
+        const meta = tr.getMeta(findPluginKey) as (Partial<FindState> & { resumeAt?: number }) | undefined;
+        if (!meta && (!tr.docChanged || !prev.query)) return prev;
         const query = meta?.query ?? prev.query, caseSensitive = meta?.caseSensitive ?? prev.caseSensitive;
-        const matches = tr.docChanged || meta?.query !== undefined || meta?.caseSensitive !== undefined
+        const matches = tr.docChanged || query !== prev.query || caseSensitive !== prev.caseSensitive
           ? computeMatches(newState.doc, query, caseSensitive) : prev.matches;
-        const rawIdx = meta?.index ?? prev.index;
-        return { query, caseSensitive, matches, index: matches.length ? ((rawIdx % matches.length) + matches.length) % matches.length : 0 };
+        const rawIdx = meta?.resumeAt === undefined ? meta?.index ?? prev.index : nextMatchIndex(matches, meta.resumeAt);
+        const index = matches.length ? ((rawIdx % matches.length) + matches.length) % matches.length : 0;
+        if (matches === prev.matches && index === prev.index) return prev;
+        const decorations = DecorationSet.create(newState.doc, matches.map((m, i) =>
+          Decoration.inline(m.from, m.to, { class: i === index ? 'tp-find-hit is-current' : 'tp-find-hit' }, { currentHit: i === index })));
+        return { query, caseSensitive, matches, index, decorations };
       },
     },
     props: {
-      decorations(state) {
-        const fs = findPluginKey.getState(state);
-        if (!fs?.matches.length) return DecorationSet.empty;
-        return DecorationSet.create(state.doc, fs.matches.map((m, i) =>
-          Decoration.inline(m.from, m.to, { class: i === fs.index ? 'tp-find-hit is-current' : 'tp-find-hit' })));
-      },
+      decorations: state => findPluginKey.getState(state)?.decorations ?? DecorationSet.empty,
     },
   });
 }
@@ -741,16 +810,42 @@ const SIMPLE_COMMANDS: Record<string, Command> = {
   'table-align-center': setTableColumnAlign('center'), 'table-align-right': setTableColumnAlign('right'),
 };
 
-const NODE_INSERTS: Record<string, () => PMNode> = {
+const NODE_INSERTS: Record<string, (text: string) => PMNode> = {
   rule: () => S.nodes.horizontal_rule.create(),
-  code: () => S.nodes.code_block.create({ language: '', foldId: '' }),
+  code: (text) => S.nodes.code_block.create(null, text ? S.text(text) : undefined),
   mermaid: () => S.nodes.flow_block.create({ content: 'graph LR\n  A[记录] --> B[整理]\n  B --> C[回看]' }),
-  math: () => S.nodes.math_block.create({ content: 'E = mc^2' }),
-  inlinemath: () => S.nodes.math_inline.create({ content: 'x^2 + y^2' }),
+  math: (text) => S.nodes.math_block.create({ content: text || 'E = mc^2' }),
+  inlinemath: (text) => S.nodes.math_inline.create({ content: text || 'x^2 + y^2' }),
   html: () => S.nodes.html_block.create({ content: '<details>\n<summary>详情</summary>\n\n</details>' }),
   toc: () => S.nodes.toc.create(),
   break: () => S.nodes.hard_break.create(),
 };
+
+function headingCommand(level: number): Command {
+  return (state, dispatch) => {
+    const tr = state.tr;
+    // Limit each lift to one list so a selection starting in a sublist never lifts its unselected parent.
+    for (;;) {
+      let first = -1;
+      tr.doc.nodesBetween(tr.selection.from, tr.selection.to, (node, pos, parent) => {
+        if (first >= 0) return false;
+        if (node.type === S.nodes.paragraph && parent?.type === S.nodes.list_item) first = pos + 1;
+        return node.isBlock;
+      });
+      if (first < 0) break;
+      const start = tr.doc.resolve(first);
+      const end = tr.doc.resolve(Math.min(start.end(-2), tr.selection.to));
+      const scoped = EditorState.create({ doc: tr.doc, selection: TextSelection.between(start, end) });
+      if (!liftListItem(S.nodes.list_item)(scoped, (lift) => {
+        for (const step of lift.steps) tr.step(step);
+      })) return false;
+    }
+    tr.setBlockType(tr.selection.from, tr.selection.to, S.nodes.heading, { level });
+    if (!tr.docChanged) return false;
+    dispatch?.(closeHistory(tr).scrollIntoView());
+    return true;
+  };
+}
 
 export function executeEditorCommand(
   view: EditorView,
@@ -761,23 +856,18 @@ export function executeEditorCommand(
   const dispatch = (tr: Transaction) => view.dispatch(tr.scrollIntoView());
 
   if (SIMPLE_COMMANDS[id]) return SIMPLE_COMMANDS[id](state, dispatch);
-  if (/^h[1-6]$/.test(id)) {
-    const level = Number(id[1]);
-    if (findAncestor(state, 'list_item')) {
-      let lifted: Transaction | null = null;
-      if (liftListItem(S.nodes.list_item)(state, (tr) => { lifted = tr; }) && lifted) {
-        const afterLift = state.apply(lifted);
-        let headingTr: Transaction | null = null;
-        if (setBlockType(S.nodes.heading, { level })(afterLift, (tr) => { headingTr = tr; }) && headingTr) {
-          const combined = appendSteps(appendSteps(state.tr, lifted), headingTr);
-          dispatch(closeHistory(combined));
-          return true;
-        }
-      }
+  if (/^h[1-6]$/.test(id)) return headingCommand(Number(id[1]))(state, dispatch);
+  if (NODE_INSERTS[id]) {
+    let text = '';
+    if (!state.selection.empty && (id === 'code' || id === 'math' || id === 'inlinemath')) {
+      const { from, to } = state.selection;
+      text = state.doc.textBetween(from, to, '\n', node => node.type === S.nodes.hard_break ? '\n' : '\uFFFC');
+      // Preserve selections containing objects that cannot be converted to plain text.
+      if (text.includes('\uFFFC') || (id === 'inlinemath' && text.includes('\n'))) return false;
     }
-    return setBlockType(S.nodes.heading, { level })(state, dispatch);
+    dispatch(state.tr.replaceSelectionWith(NODE_INSERTS[id](text)));
+    return true;
   }
-  if (NODE_INSERTS[id]) { dispatch(state.tr.replaceSelectionWith(NODE_INSERTS[id]())); return true; }
   if (id.startsWith('callout-')) {
     const type = id.slice(8).toUpperCase();
     dispatch(state.tr.replaceSelectionWith(S.nodes.blockquote.create({ callout: type, calloutTitle: CALLOUT_TITLES[type] || type }, S.nodes.paragraph.create())));
@@ -785,8 +875,15 @@ export function executeEditorCommand(
   }
   if (id === 'frontmatter') { dispatch(state.tr.insert(0, S.nodes.front_matter.create(null, S.text('title: 新文档\ntags: [笔记]')))); return true; }
   if (id === 'footnote') {
-    const tr = state.tr.replaceSelectionWith(S.nodes.footnote_ref.create({ label: '1' }));
-    dispatch(tr.insert(tr.doc.content.size, S.nodes.footnote_def.create({ label: '1' }, S.text('补充说明。'))));
+    const used = new Set<string>();
+    state.doc.descendants((node) => {
+      if (node.type === S.nodes.footnote_ref || node.type === S.nodes.footnote_def) used.add(node.attrs.label);
+    });
+    let n = 1;
+    while (used.has(String(n))) n++;
+    const label = String(n);
+    const tr = state.tr.replaceSelectionWith(S.nodes.footnote_ref.create({ label }));
+    dispatch(tr.insert(tr.doc.content.size, S.nodes.footnote_def.create({ label }, S.text('补充说明。'))));
     return true;
   }
   if (id === 'escape') { dispatch(state.tr.insertText('*原样显示的星号*')); return true; }
@@ -796,8 +893,13 @@ export function executeEditorCommand(
     return true;
   }
   if (id === 'link-insert' && extra?.url) {
-    const mark = S.marks.link.create({ href: extra.url }), { from, to, empty } = state.selection;
-    dispatch(empty ? state.tr.insert(from, S.text(extra.label || extra.url, [mark])) : state.tr.addMark(from, to, mark));
+    const mark = S.marks.link.create({ href: extra.url }), { from, to, empty, $from, $to } = state.selection;
+    const label = extra.label || extra.url;
+    const selected = state.doc.textBetween(from, to);
+    if (empty) dispatch(state.tr.insert(from, S.text(label, [mark])));
+    else if (extra.label && $from.sameParent($to) && selected.length === to - from && extra.label !== selected) {
+      dispatch(state.tr.insertText(label, from, to).addMark(from, from + label.length, mark));
+    } else dispatch(state.tr.addMark(from, to, mark));
     return true;
   }
   if (id === 'image-insert' && extra?.url) {
@@ -881,7 +983,7 @@ export function buildEditorPlugins(options: {
 
   const fire = (id: string): Command => () => (options.onShortcutCommand(id), true);
   const headings: Record<string, Command> = {};
-  for (let l = 1; l <= 6; l++) headings[`Mod-${l}`] = setBlockType(S.nodes.heading, { level: l });
+  for (let l = 1; l <= 6; l++) headings[`Mod-${l}`] = headingCommand(l);
 
   return [
     history({ depth: 200, newGroupDelay: 350 }),

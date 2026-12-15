@@ -1,8 +1,8 @@
 function stripInlineDecorations(text: string): string {
+  // Keep code intact while dropping HTML, images and link destinations.
   return text
-    .replace(/<!--[\s\S]*?-->|<[^>]+>|!\[[^\]]*\]\([^)]*\)/g, '')
-    .replace(/\[([^\]]+)\]\([^)]*\)|`([^`]*)`/g, '$1$2')
-    .replace(/(\*\*|__|~~|==|\*|_)/g, '')
+    .replace(/(`[^`]+`)|<!--[\s\S]*?-->|<[^>]+>|!\[[^\]]*\]\([^)]*\)|\[([^\]]+)\]\([^)]*\)/g, '$1$2')
+    .replace(/`([^`]+)`|\\([_*~=`])|([\p{L}\p{N}\p{M}]_+)(?=[\p{L}\p{N}\p{M}])|((?:^|\s)\*(?=\s|$))|_+|\*+|~~|==/gu, '$1$2$3$4')
     .trim();
 }
 
@@ -28,44 +28,45 @@ function headingTitle(line: string): string | undefined {
   return m ? stripInlineDecorations(m[1].replace(/\s+#+\s*$/, '')) : undefined;
 }
 
+function findDocumentHeading(lines: string[], start: number) {
+  let fence: string | null = null;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i], prev = fence;
+    fence = nextFence(line, fence);
+    if (prev || fence) continue;
+    const title = headingTitle(line);
+    if (title) return { index: i, title, setext: false };
+    if (!/^ {0,3}=+\s*$/.test(lines[i + 1] ?? '')) continue;
+    // A Setext underline can only promote paragraph text, not code or another block.
+    const text = line.replace(/^ {0,3}/, '');
+    if (/^(?:[ \t#>]|(?:[-*+]|\d{1,9}[.)])(?:\s|$)|-{3,}\s*$)/.test(text)) continue;
+    const candidate = stripInlineDecorations(text);
+    if (candidate) return { index: i, title: candidate, setext: true };
+  }
+}
+
 export function extractDocumentTitle(markdown: string, fallback: string): string {
   const nl = markdown.indexOf('\n');
   const first = headingTitle(nl === -1 ? markdown : markdown.slice(0, nl).replace(/\r$/, ''));
   if (first) return first;
   const lines = markdown.split(/\r?\n/), fm = parseFrontMatter(lines);
-  let fence: string | null = null;
-  for (let i = fm.endIndex; i < lines.length; i++) {
-    const line = lines[i], prev = fence;
-    fence = nextFence(line, fence);
-    if (prev || fence) continue;
-    const title = headingTitle(line);
-    if (title) return title;
-    if (i + 1 < lines.length && /^ {0,3}=+\s*$/.test(lines[i + 1]) && !/^ {0,3}[#>*-]/.test(line)) {
-      const candidate = stripInlineDecorations(line);
-      if (candidate) return candidate;
-    }
-  }
-  return fm.titleValue || fallback;
+  return findDocumentHeading(lines, fm.endIndex)?.title || fm.titleValue || fallback;
 }
 
 export function renameDocumentTitle(markdown: string, previousTitle: string, nextTitle: string): string {
   const prev = previousTitle.trim(), next = nextTitle.trim();
   if (!next) return markdown;
   const eol = markdown.includes('\r\n') ? '\r\n' : '\n', lines = markdown.split(/\r?\n/), fm = parseFrontMatter(lines);
-  let changed = false, fence: string | null = null;
+  let changed = false;
   if (fm.titleLineIndex !== -1 && fm.titleValue === prev) {
-    lines[fm.titleLineIndex] = lines[fm.titleLineIndex].replace(/^(\s*title\s*:\s*)(.+?)(\s*)$/, `$1${next}$3`);
+    lines[fm.titleLineIndex] = lines[fm.titleLineIndex].replace(/^(\s*title\s*:\s*).+?(\s*)$/, (_, prefix, suffix) => prefix + next + suffix);
     changed = true;
   }
-  for (let i = fm.endIndex; i < lines.length; i++) {
-    const prevFence = fence;
-    fence = nextFence(lines[i], fence);
-    if (prevFence || fence) continue;
-    const title = headingTitle(lines[i]);
-    if (title !== undefined) {
-      if (title === prev) { lines[i] = `# ${next}`; changed = true; }
-      break;
-    }
+  const heading = findDocumentHeading(lines, fm.endIndex);
+  if (heading?.title === prev) {
+    const line = lines[heading.index];
+    lines[heading.index] = heading.setext ? line.replace(line.trim(), () => next) : `# ${next}`;
+    changed = true;
   }
   return changed ? lines.join(eol) : markdown;
 }
@@ -81,14 +82,10 @@ export function plainTextFromMarkdown(markdown: string): string {
     if (prev || fence) { if (prev && fence) out.push(line); continue; }
     const trimmed = line.trim();
     if (!trimmed || /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line) || /^\[TOC\]$/i.test(trimmed) || /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(trimmed)) continue;
-    line = line
-      .replace(/<!--[\s\S]*?-->|<[^>]+>|!\[[^\]]*\]\([^)]*\)/g, '')
+    line = stripInlineDecorations(line
       .replace(/^ {0,3}#{1,6}\s+|\s+#+\s*$|^(?: {0,3}>\s*)+|\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/gi, '')
       .replace(/^\s*(?:[-*+]|\d+[.)]|[a-zA-Z][.)])\s+(?:\[[ xX]\]\s+)?|^\s*\[[ xX]\]\s+/, '')
-      .replace(/\[([^\]]+)\]\([^)]*\)|`([^`]*)`/g, '$1$2')
-      .replace(/\|/g, ' ')
-      .replace(/([\p{L}\p{N}\p{M}]_+)(?=[\p{L}\p{N}\p{M}])|_+|\*+|~~|==/gu, '$1')
-      .trim();
+      .replace(/\|/g, ' '));
     if (line) out.push(line);
   }
   return out.join('\n');

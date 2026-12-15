@@ -41,6 +41,8 @@ async fn write_store<T: Send + 'static>(
     let store = Arc::clone(&s.0);
     tauri::async_runtime::spawn_blocking(move || {
         let guard = store.write().map_err(|_| "存储暂时不可用，请重启应用".to_string())?;
+        // Replay an interrupted workspace save before accepting any newer document.
+        guard.recover()?;
         op(&guard)
     }).await.map_err(|e| e.to_string())?
 }

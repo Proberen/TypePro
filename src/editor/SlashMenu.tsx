@@ -35,6 +35,8 @@ export default function SlashMenu({ x, y, inlineQuery, onCommand, onClose }: Sla
   const effectiveQuery = isInline ? inlineQuery : query;
   const list = filterSlashCommands(effectiveQuery, category);
   const selected = Math.min(index, Math.max(0, list.length - 1));
+  const clampedX = Math.max(12, Math.min(x, (typeof window !== 'undefined' ? window.innerWidth : 1200) - 332));
+  const clampedY = typeof window !== 'undefined' && y + 360 > window.innerHeight ? Math.max(12, y - 376) : Math.max(12, y);
 
   useEffect(() => {
     if (!isInline) input.current?.focus();
@@ -46,18 +48,24 @@ export default function SlashMenu({ x, y, inlineQuery, onCommand, onClose }: Sla
   useEffect(() => { setIndex(0); }, [effectiveQuery]);
   useEffect(() => { menu.current?.querySelector('.is-selected')?.scrollIntoView({ block: 'nearest' }); }, [selected]);
 
+  const handleKey = (e: KeyboardEvent) => {
+    if (ime.current.handleKeyDown(e) !== 'allow') return;
+    const arrow = e.key === 'ArrowDown' || e.key === 'ArrowUp';
+    if (e.key !== 'Escape' && !((arrow || e.key === 'Enter') && list.length)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.key === 'Escape') onClose(!isInline);
+    else if (arrow) setIndex((p) => (Math.min(p, list.length - 1) + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length);
+    else onCommand(list[selected]);
+  };
+
   useEffect(() => {
     if (!isInline) return;
     const onCompStart = () => ime.current.onCompositionStart();
     const onCompEnd = (e: CompositionEvent) => ime.current.onCompositionEnd(e.timeStamp);
     const onKeyUp = (e: KeyboardEvent) => ime.current.onKeyUp(e);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (ime.current.handleKeyDown(e) !== 'allow') return;
-      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(false); }
-      else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && list.length) {
-        e.preventDefault(); e.stopPropagation();
-        setIndex((p) => (Math.min(p, list.length - 1) + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length);
-      } else if (e.key === 'Enter' && list[selected]) { e.preventDefault(); e.stopPropagation(); onCommand(list[selected]); }
+      if (e.target instanceof Element && e.target.closest('.ProseMirror')) handleKey(e);
     };
     window.addEventListener('compositionstart', onCompStart, true);
     window.addEventListener('compositionend', onCompEnd, true);
@@ -69,18 +77,13 @@ export default function SlashMenu({ x, y, inlineQuery, onCommand, onClose }: Sla
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [isInline, list, selected, onCommand, onClose]);
+  }, [isInline, handleKey]);
 
   return (
-    <div ref={menu} className="editor-slash-menu" role="dialog" aria-label="插入语法" style={{ left: x, top: y }}
+    <div ref={menu} className="editor-slash-menu" role="dialog" aria-label="插入语法" style={{ left: clampedX, top: clampedY }}
       onCompositionStart={() => ime.current.onCompositionStart()} onCompositionEnd={(e) => ime.current.onCompositionEnd(e.timeStamp)}
       onKeyUp={(e) => ime.current.onKeyUp(e.nativeEvent)} onBlur={() => ime.current.onBlur()}
-      onKeyDown={(e) => {
-        if (ime.current.handleKeyDown(e.nativeEvent) !== 'allow') return;
-        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(!isInline); }
-        else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setIndex((selected + (e.key === 'ArrowDown' ? 1 : -1) + Math.max(1, list.length)) % Math.max(1, list.length)); }
-        else if (e.key === 'Enter' && list[selected]) { e.preventDefault(); onCommand(list[selected]); }
-      }}>
+      onKeyDown={(e) => handleKey(e.nativeEvent)}>
       <div className="editor-slash-search">
         <b>/</b>
         <input ref={input} role="combobox" aria-expanded="true" aria-controls="editor-slash-results"
@@ -101,7 +104,7 @@ export default function SlashMenu({ x, y, inlineQuery, onCommand, onClose }: Sla
             {(i === 0 || list[i - 1].category !== item.category) && <div className="editor-slash-group">{item.category}</div>}
             <button type="button" id={`editor-command-${item.id}`} className={`editor-slash-item ${selected === i ? 'is-selected' : ''}`}
               role="option" aria-selected={selected === i} onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => setIndex(i)} onClick={() => onCommand(item)}>
+              onMouseMove={() => setIndex(i)} onClick={() => onCommand(item)}>
               <span className="editor-slash-symbol"><CommandIcon symbol={item.symbol} /></span>
               <span>{item.label}</span>
               <kbd title={item.syntax}>{EDITOR_SHORTCUTS.find((s) => s.id === item.id)?.keys || item.syntax}</kbd>

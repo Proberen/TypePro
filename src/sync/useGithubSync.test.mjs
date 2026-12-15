@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerHooks } from "node:module";
+import { createDocumentQueue } from "../lib/documentQueue.ts";
 
 // Node strips TypeScript types; match Vite's extension resolution for this test.
 registerHooks({ resolve(specifier, context, next) {
@@ -10,7 +11,7 @@ registerHooks({ resolve(specifier, context, next) {
     throw error;
   }
 } });
-const { synchronizeGithubWorkspace } = await import("./useGithubSync.ts");
+const { synchronizeGithubWorkspace, commitSyncedWorkspace } = await import("./useGithubSync.ts");
 const { createSyncSnapshot, toSyncWorkspace } = await import("./model.ts");
 const id = value => `00000000-0000-4000-8000-${String(value).padStart(12, "0")}`;
 const time = "2026-10-21T10:00:00.000Z", successfulSyncTime = "2026-10-21T11:00:00.000Z";
@@ -33,6 +34,121 @@ function fixture(local, base = local, remote = local) {
   };
   return { options, api, calls, run: () => synchronizeGithubWorkspace(() => options, api) };
 }
+
+// The lazy vault writes documents to disk independently of the sync snapshot.
+function lazyVault(localA = "A0") {
+  const base = workspace(doc(10, "A0"), doc(11, "B0"));
+  const remote = workspace(doc(10, "A0"), doc(11, "B1"));
+  let disk = workspace(doc(10, localA), doc(11, "B0"));
+  const f = fixture(disk, base, remote);
+  const onDisk = documentId => disk.notebooks[0].documents.find(d => d.id === documentId);
+  const queue = createDocumentQueue(
+    async (_, documentId) => structuredClone(onDisk(documentId)),
+    async (_, documentId, title, markdown, updatedAt) => {
+      Object.assign(onDisk(documentId), { title, markdown, updatedAt });
+    },
+    () => {},
+  );
+  const apply = f.options.apply;
+  f.options.current.current = null;
+  f.options.loadFull = async () => structuredClone(disk);
+  f.options.localRevision = queue.localRevision;
+  f.options.flush = queue.flush;
+  f.options.apply = (...args) => {
+    apply(...args);
+    disk = structuredClone(f.options.current.current);
+    queue.cache.clear();
+  };
+  function type(markdown) {
+    queue.enqueue(id(1), doc(10, markdown));
+  }
+  function verify(markdown) {
+    assert.equal(queue.hasDrafts(), false);
+    assert.equal(find(disk).markdown, markdown);
+    assert.equal(find(disk, 11).markdown, "B1");
+    const published = f.calls.published.at(-1) ?? { head: "a".repeat(40), snapshot: snapshot(remote) };
+    assert.deepEqual(f.calls.checkpoints, [published]);
+  }
+  return { ...f, type, verify };
+}
+
+test("the final workspace write reconciles late edits and keeps both versions in a conflict", async () => {
+  const local = workspace(doc(10, "A0"), doc(11, "B0"));
+  const merged = workspace(doc(10, "A0"), doc(11, "B1"));
+  const queue = createDocumentQueue(async () => assert.fail(), async () => assert.fail(), () => {});
+  let disk, installed, count = 0, waiting;
+  const save = async value => {
+    disk = value;
+    if (++count === 1) {
+      queue.enqueue(id(1), doc(10, "A1"));
+      queue.enqueue(id(1), doc(11, "B2"));
+      waiting = queue.flush();
+    }
+  };
+  const conflicts = await commitSyncedWorkspace(queue, 0, local, merged, () => {}, save, value => { installed = value; });
+  await waiting;
+  assert.equal(conflicts, 1);
+  assert.equal(find(disk).markdown, "A1");
+  assert.equal(find(disk, 11).markdown, "B2");
+  assert.equal(disk.notebooks[0].documents[2].markdown, "B1");
+  assert.deepEqual(installed, disk);
+  assert.deepEqual(disk.plugins, local.plugins);
+  assert.equal(queue.hasDrafts(), false);
+});
+
+test("a stale commit waiting for the writer aborts, and a failed save never acknowledges late drafts", async () => {
+  const local = workspace(doc());
+  const queue = createDocumentQueue(async () => assert.fail(), async () => {}, () => {});
+  const stale = commitSyncedWorkspace(queue, 0, local, local, () => {}, assert.fail, assert.fail);
+  queue.enqueue(id(1), doc());
+  assert.equal(await stale, false);
+  await queue.flush();
+  const save = async () => {
+    queue.enqueue(id(1), doc(10, "late"));
+    throw new Error("disk full");
+  };
+  await assert.rejects(commitSyncedWorkspace(queue, queue.localRevision(), local, local, () => {}, save, assert.fail), /disk full/);
+  assert.equal(queue.draft(id(10)).markdown, "late");
+  await queue.flush();
+});
+
+test("lazy vault preserves a completed local save while downloading an unrelated remote edit", async () => {
+  const f = lazyVault();
+  const read = f.api.readRemote;
+  f.api.readRemote = async () => {
+    f.type("A1");
+    await f.options.flush();
+    return read();
+  };
+  await f.run();
+  f.verify("A1");
+});
+
+test("lazy vault preserves typing saved during publication without changing the checkpoint", async () => {
+  const f = lazyVault("A1");
+  const publish = f.api.publish;
+  f.api.publish = async (...args) => {
+    const result = await publish(...args);
+    f.type("A2");
+    await f.options.flush();
+    return result;
+  };
+  await f.run();
+  f.verify("A2");
+  assert.equal(find(f.calls.checkpoints[0].snapshot).markdown, "A1");
+});
+
+test("lazy vault rechecks a debounced edit collected after merge before replacing the visible document", async () => {
+  const f = lazyVault("A1");
+  let collections = 0;
+  f.options.collect = () => {
+    if (f.calls.published.length && ++collections === 2) f.type("A2");
+  };
+  await f.run();
+  f.verify("A2");
+  assert.equal(find(f.options.current.current).markdown, "A2");
+  assert.equal(find(f.calls.checkpoints[0].snapshot).markdown, "A1");
+});
 
 test("complete native wire snapshots enter the real merge flow and refresh successful-sync metadata", async () => {
   const base = workspace(doc(), doc(11));
@@ -78,6 +194,47 @@ test("a debounced keystroke collected after async merge invalidates CAS before l
   assert.equal(find(f.options.current.current).markdown, "debounced typing");
   assert.equal(find(f.options.current.current, 11).markdown, "remote edit");
   assert.equal(find(f.calls.checkpoints[0].snapshot).markdown, "base");
+});
+
+test("a local reorder is published once and applied on another device without publishing the old order", async () => {
+  const base = workspace(doc(10), doc(11), doc(12));
+  const reordered = workspace(doc(12), doc(10), doc(11));
+  const first = fixture(reordered, base, base);
+  await first.run();
+  assert.deepEqual(first.calls.published[0].snapshot, snapshot(reordered));
+  const second = fixture(base, base, first.calls.published[0].snapshot);
+  await second.run();
+  assert.equal(second.calls.published.length, 0);
+  assert.equal(second.calls.applies, 1);
+  assert.deepEqual(second.options.current.current, reordered);
+  assert.deepEqual(second.calls.checkpoints[0].snapshot, snapshot(reordered));
+});
+
+test("a newly added document dragged to the front keeps its position on download", async () => {
+  const base = workspace(doc(10), doc(11));
+  const remote = workspace(doc(12), doc(10), doc(11));
+  const f = fixture(base, base, remote);
+  await f.run();
+  assert.equal(f.calls.published.length, 0);
+  assert.deepEqual(f.options.current.current, remote);
+});
+
+test("reordering again during upload stays local until the next sync", async () => {
+  const base = workspace(doc(10), doc(11), doc(12));
+  const sent = workspace(doc(12), doc(10), doc(11));
+  const latest = workspace(doc(11), doc(12), doc(10));
+  const f = fixture(sent, base, base);
+  const publish = f.api.publish;
+  f.api.publish = async (...args) => {
+    f.options.current.current = latest;
+    return publish(...args);
+  };
+  await f.run();
+  assert.deepEqual(f.options.current.current, latest);
+  assert.deepEqual(f.calls.checkpoints[0].snapshot, snapshot(sent));
+  const next = fixture(latest, sent, sent);
+  await next.run();
+  assert.deepEqual(next.calls.published[0].snapshot, snapshot(latest));
 });
 
 test("unchanged remote avoids a commit but checkpoints its exact snapshot", async () => {

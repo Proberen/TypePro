@@ -1,13 +1,15 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDownUp, CheckCircle2, ChevronRight, FileText, GitBranch, MoreHorizontal, Notebook, Palette, Plus, Search } from "lucide-react";
-import type { IndexedNotebook, SearchHit } from "./lib/types";
+import type { IndexedNotebook } from "./lib/types";
 import { createIMEGuard } from "./editor/ime-guard";
-import { native, searchDocuments } from "./lib/bridge";
+import { native, type searchDocuments } from "./lib/bridge";
+import { useDocumentSearch } from "./lib/useDocumentSearch";
 import { readRecentDocuments } from "./lib/recent";
 import { NotebookCover } from "./CoverPicker";
 
 export interface HomeProps {
   notebooks: IndexedNotebook[];
+  onSearch: typeof searchDocuments;
   onOpen: (bookId: string, docId?: string, bodyTerm?: string) => void;
   onCreate: () => void;
   onMenu: (bookId: string, anchor: HTMLElement) => void;
@@ -33,22 +35,14 @@ function dateLabel(value?: string, short = false) {
 }
 
 export default memo(function Home({
-  notebooks, onOpen, onCreate, onMenu, onTheme, onTransfer, onSync, syncLabel, onMore, extensions, actions,
+  notebooks, onOpen, onSearch, onCreate, onMenu, onTheme, onTransfer, onSync, syncLabel, onMore, extensions, actions,
 }: HomeProps) {
   const [search, setSearch] = useState("");
-  const [hits, setHits] = useState<SearchHit[]>([]);
   const searchInput = useRef<HTMLInputElement>(null);
   const imeGuard = useRef(createIMEGuard());
   const query = search.trim();
 
-  useEffect(() => {
-    if (!query) { setHits([]); return; }
-    let active = true;
-    const timer = setTimeout(() => {
-      void searchDocuments(query, 12, 0).then((r) => { if (active) setHits(r.results); }, () => { if (active) setHits([]); });
-    }, 100);
-    return () => { active = false; clearTimeout(timer); };
-  }, [query]);
+  const { hits, pending, error, submit, cancelSubmit } = useDocumentSearch(query || null, 12, onSearch);
 
   const books = useMemo(() => {
     if (!query) return notebooks;
@@ -66,11 +60,6 @@ export default memo(function Home({
       })
       .slice(0, 2);
   }, [notebooks]);
-
-  function openFirstResult() {
-    if (hits[0]) onOpen(hits[0].notebookId, hits[0].id, hits[0].matchInBody ? query : undefined);
-    else if (books.length) onOpen(books[0].id);
-  }
 
   return (
     <main className="tp-home">
@@ -104,14 +93,21 @@ export default memo(function Home({
                   onCompositionStart={() => imeGuard.current.onCompositionStart()}
                   onCompositionEnd={(e) => imeGuard.current.onCompositionEnd(e.timeStamp)}
                   onKeyUp={(e) => imeGuard.current.onKeyUp(e.nativeEvent)}
-                  onBlur={() => imeGuard.current.onBlur()}
+                  onBlur={() => { imeGuard.current.onBlur(); cancelSubmit(); }}
                   onKeyDown={(e) => {
                     if (imeGuard.current.handleKeyDown(e.nativeEvent) !== "allow" || e.key !== "Enter") return;
-                    if (hits.length || books.length) { e.preventDefault(); openFirstResult(); }
+                    if (!query) return;
+                    e.preventDefault();
+                    submit(([hit]) => {
+                      if (hit) onOpen(hit.notebookId, hit.id, hit.matchInBody ? query : undefined);
+                      else if (books.length) onOpen(books[0].id, books[0].documents.find(d => d.title.toLowerCase().includes(query.toLowerCase()))?.id);
+                    });
                   }}
                 />
                 <kbd>⌘ K</kbd>
               </label>
+              {pending && <p className="muted" role="status">正在搜索…</p>}
+              {error && <p className="tp-field-error" role="alert">搜索失败，{error}</p>}
               {query && hits.length > 0 && (
                 <div className="tp-search-hits" role="list" aria-label="匹配的文档">
                   {hits.slice(0, 8).map((hit) => (
@@ -170,7 +166,7 @@ export default memo(function Home({
                     </section>
                   )}
                 </>
-              ) : (
+              ) : pending || error ? null : (
                 <section className="tp-empty tp-search-empty">
                   <div className="tp-empty-mark"><Search /></div>
                   <h2>没有找到相关笔记</h2>

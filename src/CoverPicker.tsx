@@ -1,19 +1,24 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { Check, ImagePlus, Notebook } from "lucide-react";
-import { resolveAssetUrl } from "./lib/bridge";
+import { native, resolveAsset, resolveAssetUrl } from "./lib/bridge";
+
+function CustomCover({ path }: { path: string }) {
+  const [url, setUrl] = useState(() => {
+    const src = native && resolveAssetUrl(path);
+    return typeof src === "string" ? src : "";
+  });
+  useEffect(() => {
+    if (native) return;
+    let active = true;
+    void resolveAsset(path).catch(() => "").then(src => { if (active) setUrl(src); });
+    return () => { active = false; };
+  }, [path]);
+  return url ? <img src={url} alt="" onError={() => setUrl("")} /> : <Notebook />;
+}
 
 export function NotebookCover({ cover, className = "" }: { cover?: string; className?: string }) {
-  const [asset, setAsset] = useState<{ path: string; url: string } | null>(null);
   const preset = /^preset:([0-5])$/.exec(cover || "");
   const local = cover?.startsWith("../../assets/") ? cover : null;
-  const syncUrl = local ? (() => { const r = resolveAssetUrl(local); return typeof r === "string" ? r : null; })() : null;
-  useEffect(() => {
-    if (!local || syncUrl) return;
-    let active = true;
-    void Promise.resolve(resolveAssetUrl(local)).then(url => { if (active) setAsset({ path: local, url }); }).catch(() => { if (active) setAsset(null); });
-    return () => { active = false; };
-  }, [local, syncUrl]);
-  const url = syncUrl ?? (local && asset?.path === local ? asset.url : null);
   const index = preset ? Number(preset[1]) : 0;
   const style: CSSProperties | undefined = preset ? {
     backgroundImage: 'url("/covers/typepro-covers.jpg")',
@@ -21,28 +26,36 @@ export function NotebookCover({ cover, className = "" }: { cover?: string; class
     backgroundPosition: `${(index % 3) * 50}% ${Math.floor(index / 3) * 100}%`,
   } : undefined;
   return <span className={`tp-notebook-cover ${className}`} style={style} aria-hidden="true">
-    {url ? <img src={url} alt="" /> : !preset && <Notebook />}
+    {local ? <CustomCover key={local} path={local} /> : !preset && <Notebook />}
   </span>;
 }
 
 export interface CoverPickerProps {
   value: string;
+  uploading: boolean;
   onChange: (value: string) => void;
   onUpload: () => Promise<string | null>;
 }
 
-export default function CoverPicker({ value, onChange, onUpload }: CoverPickerProps) {
-  const [busy, setBusy] = useState(false);
+export default function CoverPicker({ value, uploading, onChange, onUpload }: CoverPickerProps) {
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [error, setError] = useState("");
   async function upload() {
-    setBusy(true); setError("");
-    try { const path = await onUpload(); if (path) onChange(path); }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
-    finally { setBusy(false); }
+    setError("");
+    try {
+      const path = await onUpload();
+      if (mounted.current && path) onChange(path);
+    } catch (error) {
+      if (mounted.current) setError(error instanceof Error ? error.message : String(error));
+    }
   }
   return <section className="tp-cover-picker" aria-label="笔记图片">
-    <div className="tp-cover-heading"><span>笔记图片</span><button className="tp-button tp-outline tp-small" type="button" disabled={busy} onClick={upload}><ImagePlus />{busy ? "上传中…" : "上传图片"}</button></div>
-    <div className="tp-cover-grid">{Array.from({ length: 6 }, (_, index) => <button key={index} className={`tp-cover-option ${value === `preset:${index}` ? "tp-selected" : ""}`} type="button" disabled={busy} aria-label={`内置图片 ${index + 1}`} aria-pressed={value === `preset:${index}`} onClick={() => { setError(""); onChange(`preset:${index}`); }}>
+    <div className="tp-cover-heading"><span>笔记图片</span><button className="tp-button tp-outline tp-small" type="button" disabled={uploading} onClick={upload}><ImagePlus />{uploading ? "上传中…" : "上传图片"}</button></div>
+    <div className="tp-cover-grid">{Array.from({ length: 6 }, (_, index) => <button key={index} className={`tp-cover-option ${value === `preset:${index}` ? "tp-selected" : ""}`} type="button" disabled={uploading} aria-label={`内置图片 ${index + 1}`} aria-pressed={value === `preset:${index}`} onClick={() => { setError(""); onChange(`preset:${index}`); }}>
       <NotebookCover cover={`preset:${index}`} />{value === `preset:${index}` && <span className="tp-cover-check"><Check /></span>}
     </button>)}</div>
     {value.startsWith("../../assets/") && <div className="tp-custom-cover"><NotebookCover cover={value} /><span>自定义图片</span><Check aria-label="已选择" /></div>}

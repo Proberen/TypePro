@@ -110,31 +110,31 @@ export function changeSourceFormat(text: string, start: number, end: number, id:
   return { text: text.slice(0, from) + replacement + text.slice(to), start: from, end: from + replacement.length };
 }
 
-export function headingSourceOffsets(text: string) {
-  const positions: number[] = [];
-  const lines = text.match(/[^\n]*\n|[^\n]+$/g) || [];
-  let offset = 0;
-  let fence = '';
-  let frontMatter = false;
-  let previous = '';
-  let previousOffset = 0;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index].replace(/\r?\n$/, '').replace(/^(?: {0,3}> ?)+/, '');
-    if (index === 0 && line === '---') frontMatter = true;
-    else if (frontMatter && /^(---|\.\.\.)\s*$/.test(line)) frontMatter = false;
-    else if (!frontMatter) {
-      const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (marker) {
-        if (!fence) fence = marker[1];
-        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = '';
-      } else if (!fence) {
-        if (/^ {0,3}#{1,6}(?:\s|$)/.test(line) || /^\s*<h[1-6](?:\s|>)/i.test(line)) positions.push(offset);
-        else if (/^ {0,3}(?:=+|-+)\s*$/.test(line) && previous.trim() && !/^\s*(?:#|[-*+]\s|\d+[.)]\s|`{3,}|~{3,})/.test(previous)) positions.push(previousOffset);
+export function parseSourceHeadings(text: string) {
+  const headings: { id: string; text: string; level: number; offset: number }[] = [];
+  const add = (offset: number, level: number, title: string) =>
+    headings.push({ id: `heading-${headings.length}`, level, text: title.trim(), offset });
+  // A leading rule is only front matter if it has a closing delimiter.
+  let offset = text.match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/)?.[0].length ?? 0;
+  let fence = '', previous = '', previousOffset = 0;
+  for (const raw of text.slice(offset).match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    const line = raw.replace(/\r?\n$/, '').replace(/^(?: {0,3}> ?)+/, '');
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = '';
+    } else if (!fence) {
+      const atx = line.match(/^ {0,3}(#{1,6})(?:\s+(.*)|$)/);
+      const html = line.match(/^\s*<h([1-6])(?:\s[^>]*)?>(.*)/i);
+      if (atx) add(offset, atx[1].length, (atx[2] ?? '').replace(/(?:^|\s+)#+\s*$/, ''));
+      else if (html) add(offset, Number(html[1]), html[2].replace(/<[^>]+>/g, ''));
+      else if (/^ {0,3}(?:=+|-+)\s*$/.test(line) && previous.trim() && !/^\s*(?:#|[-*+]\s|\d+[.)]\s)/.test(previous)) {
+        add(previousOffset, line.includes('=') ? 1 : 2, previous);
       }
     }
-    previous = frontMatter || fence ? '' : line;
+    previous = marker || fence ? '' : line;
     previousOffset = offset;
-    offset += lines[index].length;
+    offset += raw.length;
   }
-  return positions;
+  return headings;
 }

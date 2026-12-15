@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { native, openLink } from "../lib/bridge";
 import type { ExtensionState, Notebook, Workspace } from "../lib/types";
+import type { createDocumentQueue } from "../lib/documentQueue";
 import type { GithubSyncProps, GithubSyncSettings, GithubSyncState } from "./GithubSync";
 import { mergeWorkspaces } from "./merge";
 import { toSyncWorkspace, type SyncWorkspace } from "./model";
@@ -13,8 +14,9 @@ export interface GithubSyncOptions {
   flush: () => Promise<void>;
   /** Optional on-demand full-workspace loader for O(1) lazy vault architectures. */
   loadFull?: () => Promise<Workspace | null>;
-  /** Must synchronously update current and preserve local plugins. */
-  apply: (notebooks: Notebook[], extensions?: ExtensionState) => void | Promise<void>;
+  localRevision?: () => number;
+  /** False requests another merge. A number counts additional conflicts during the write. */
+  apply: (notebooks: Notebook[], extensions?: ExtensionState, revision?: number) => void | Promise<void | false | number>;
 }
 export type GithubSyncCallbacks = Omit<GithubSyncProps, "state" | "onClose">;
 
@@ -24,6 +26,36 @@ function settings(state: GithubSyncSettings): GithubSyncSettings {
 function equal(left: SyncWorkspace, right: SyncWorkspace) { return JSON.stringify(left) === JSON.stringify(right); }
 function message(error: unknown) { return error instanceof Error ? error.message : String(error); }
 
+/** Serialize the local commit only. Never hold the document writer across a network request. */
+export function commitSyncedWorkspace(
+  queue: ReturnType<typeof createDocumentQueue>, expected: number, local: Workspace, merged: Workspace,
+  collect: () => void, save: (workspace: Workspace) => Promise<void>, install: (workspace: Workspace) => void,
+) {
+  return queue.runWrite(async () => {
+    collect();
+    if (queue.localRevision() !== expected || queue.hasDrafts()) return false;
+    let target = merged, conflicts = 0;
+    for (;;) {
+      const revision = queue.localRevision();
+      if (queue.hasDrafts()) {
+        // Input received during save still belongs to the pre-sync editor. Reconcile it
+        // against that document, even when the remote moved or deleted the original.
+        const edited = local.notebooks.map(book => ({
+          ...book, documents: book.documents.map(doc => queue.draft(doc.id) ?? doc),
+        }));
+        const result = await mergeWorkspaces(toSyncWorkspace(local), toSyncWorkspace({ ...local, notebooks: edited }), toSyncWorkspace(merged));
+        target = { ...result.workspace, plugins: merged.plugins };
+        conflicts = result.conflicts;
+      }
+      await save(target);
+      collect();
+      if (!queue.acceptSnapshot(revision)) continue;
+      install(target);
+      return conflicts;
+    }
+  });
+}
+
 /** Shared by the hook and focused tests; all local access stays behind current. */
 export async function synchronizeGithubWorkspace(
   getOptions: () => GithubSyncOptions,
@@ -31,12 +63,26 @@ export async function synchronizeGithubWorkspace(
   check: () => void = () => {},
 ): Promise<{ status: NativeGithubStatus; conflicts: number } | undefined> {
   if (!getOptions().ready) return;
-  if (getOptions().loadFull) {
-    getOptions().collect();
-    await getOptions().flush();
-    getOptions().current.current = await getOptions().loadFull!();
+  if (!getOptions().loadFull && !getOptions().current.current) return;
+  let loadedRevision: number | undefined;
+  async function refreshLocal() {
+    const opts = getOptions();
+    opts.collect();
+    if (!opts.loadFull) return;
+    for (;;) {
+      const revision = opts.localRevision?.();
+      if (revision !== undefined && loadedRevision === revision) return;
+      await opts.flush();
+      check();
+      const snapshot = await opts.loadFull();
+      check();
+      opts.collect();
+      if (opts.localRevision?.() !== revision) continue;
+      opts.current.current = snapshot;
+      loadedRevision = revision;
+      return;
+    }
   }
-  if (!getOptions().current.current) return;
   for (let attempt = 0; attempt < 3; attempt++) {
     check();
     getOptions().collect();
@@ -44,7 +90,7 @@ export async function synchronizeGithubWorkspace(
     check();
     const remote = await api.readRemote();
     check();
-    getOptions().collect();
+    await refreshLocal();
     const current = getOptions().current.current;
     if (!current) throw new Error("笔记尚未加载");
     const captured = toSyncWorkspace(current);
@@ -66,7 +112,7 @@ export async function synchronizeGithubWorkspace(
     const publishedWorkspace = publication.snapshot === remote.remote && remoteWorkspace ? remoteWorkspace : toSyncWorkspace(publication.snapshot);
     // Typing and plugin writes can happen while publication or merge awaits.
     for (;;) {
-      getOptions().collect();
+      await refreshLocal();
       const latest: Workspace | null = getOptions().current.current;
       if (!latest) throw new Error("笔记尚未加载");
       const local = toSyncWorkspace(latest);
@@ -74,8 +120,12 @@ export async function synchronizeGithubWorkspace(
       check();
       // Collect debounced editor changes before comparing references as well.
       getOptions().collect();
-      if (getOptions().current.current !== latest) continue;
-      if (!equal(local, reconciled.workspace)) await getOptions().apply(reconciled.workspace.notebooks, reconciled.workspace.extensions);
+      if (getOptions().current.current !== latest || (getOptions().loadFull && getOptions().localRevision?.() !== loadedRevision)) continue;
+      if (!equal(local, reconciled.workspace)) {
+        const applied = await getOptions().apply(reconciled.workspace.notebooks, reconciled.workspace.extensions, loadedRevision);
+        if (applied === false) continue;
+        conflicts += applied ?? 0;
+      }
       conflicts += reconciled.conflicts;
       break;
     }

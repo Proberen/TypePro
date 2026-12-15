@@ -1,5 +1,7 @@
 import type { Node as PMNode } from 'prosemirror-model';
-import type { EditorView, NodeView } from 'prosemirror-view';
+import { paragraphAtBoundary } from './paragraph-boundary';
+import type { DecorationSource, EditorView, NodeView } from 'prosemirror-view';
+import { codeSearchHits } from './code-editor-state';
 import { renderFlowPreview, cancelFlowPreview } from '../flow/preview';
 import { mountCodeEditor, type CodeEditorHandle } from './CodeMirrorEditor';
 import { loadFolds, saveFolds } from './folding';
@@ -78,19 +80,21 @@ const SVG_CHEVRON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none"
 const SVG_COPY = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="8" width="12" height="13" rx="2"/><path d="M6 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></svg>';
 const SVG_FMT = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H6a2 2 0 0 0-2 2v4a3 3 0 0 1-2 3 3 3 0 0 1 2 3v4a2 2 0 0 0 2 2h2m8-18h2a2 2 0 0 1 2 2v4a3 3 0 0 0 2 3 3 3 0 0 0-2 3v4a2 2 0 0 1-2 2h-2M10 8h4m-4 4h4m-4 4h4"/></svg>';
 
-function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext): NodeView {
+function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => number | undefined, ctx: NodeViewContext, inner: DecorationSource): NodeView {
   let current = node, cm: CodeEditorHandle | null = null, syncing = false;
   const dom = el('div', 'note-codebox'); dom.dataset.tpBlock = 'code_block';
   const header = el('div', 'note-codehead');
   const foldKey = node.attrs.foldId || `${ctx.getDocumentId()}:${node.textContent.slice(0, 40)}`;
   let collapsed = loadFolds(ctx.getDocumentId()).some((f) => f.id === foldKey && f.collapsed);
 
+  let revealHit = false;
   const applyFold = () => {
-    dom.classList.toggle('note-code-collapsed', collapsed);
-    foldBtn.setAttribute('aria-expanded', String(!collapsed));
+    const hidden = collapsed && !revealHit;
+    dom.classList.toggle('note-code-collapsed', hidden);
+    foldBtn.setAttribute('aria-expanded', String(!hidden));
   };
   const foldBtn = iconBtn('折叠代码块', SVG_CHEVRON, () => {
-    collapsed = !collapsed; applyFold();
+    collapsed = !collapsed || revealHit; revealHit = false; applyFold();
     const list = loadFolds(ctx.getDocumentId()).filter((f) => f.id !== foldKey);
     list.push({ id: foldKey, code: current.textContent, collapsed });
     try { saveFolds(ctx.getDocumentId(), list); } catch { /* ignore */ }
@@ -128,6 +132,15 @@ function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => numbe
 
   cm = mountCodeEditor(host, {
     value: current.textContent, language: lang, readOnly: !view.editable, onFormatError: ctx.onError,
+    onExit(side) {
+      const pos = getPos();
+      if (pos === undefined || !view.editable) return false;
+      const tr = paragraphAtBoundary(view.state, side < 0 ? pos : pos + current.nodeSize, side);
+      if (!tr) return false;
+      view.dispatch(tr);
+      view.focus();
+      return true;
+    },
     onChange(next) {
       if (syncing || !view.editable) return;
       const pos = getPos();
@@ -145,10 +158,22 @@ function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => numbe
     cm?.setReadOnly(!editable);
   };
   const offEditable = ctx.onEditableChange?.(syncEditable);
+  let hasHits = false;
+  const showMatches = (source: DecorationSource) => {
+    const hits = codeSearchHits(source);
+    if (!hits.length && !hasHits) return;
+    hasHits = hits.length > 0;
+    revealHit = hits.some(hit => hit.current);
+    applyFold();
+    // A code edit dispatches into ProseMirror during CodeMirror's update.
+    if (syncing) queueMicrotask(() => cm?.highlight(hits));
+    else cm?.highlight(hits);
+  };
+  showMatches(inner);
 
   return {
     dom, stopEvent: () => true, ignoreMutation: () => true,
-    update(next) {
+    update(next, _outer, inner) {
       if (next.type !== current.type) return false;
       current = next;
       const nextLang = next.attrs.language || 'plaintext';
@@ -158,6 +183,7 @@ function createCodeBlockView(node: PMNode, view: EditorView, getPos: () => numbe
       }
       syncEditable(view.editable);
       if (!syncing && cm && cm.getValue() !== next.textContent) { syncing = true; cm.setValue(next.textContent); syncing = false; }
+      showMatches(inner);
       setLines(next.textContent);
       return true;
     },
@@ -390,7 +416,7 @@ function createListItemView(node: PMNode, view: EditorView, getPos: () => number
 
 export function buildNodeViews(ctx: NodeViewContext) {
   return {
-    code_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createCodeBlockView(n, v, g, ctx),
+    code_block: (n: PMNode, v: EditorView, g: () => number | undefined, _outer: unknown, inner: DecorationSource) => createCodeBlockView(n, v, g, ctx, inner),
     flow_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createFlowBlockView(n, v, g, ctx),
     math_block: (n: PMNode, v: EditorView, g: () => number | undefined) => createMathView(n, v, g, ctx, true),
     math_inline: (n: PMNode, v: EditorView, g: () => number | undefined) => createMathView(n, v, g, ctx, false),

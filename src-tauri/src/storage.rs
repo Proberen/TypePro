@@ -112,6 +112,12 @@ pub enum VaultOp {
     DeleteNotebook { #[serde(rename = "notebookId")] notebook_id: String },
     CreateDocument { #[serde(rename = "notebookId")] notebook_id: String, id: String, title: String, markdown: String, #[serde(rename = "updatedAt")] updated_at: String },
     MoveDocument { #[serde(rename = "fromNotebookId")] from_notebook_id: String, #[serde(rename = "toNotebookId")] to_notebook_id: String, #[serde(rename = "documentId")] document_id: String },
+    ReorderDocument {
+        #[serde(rename = "notebookId")] notebook_id: String,
+        #[serde(rename = "documentId")] document_id: String,
+        #[serde(rename = "targetId")] target_id: String,
+        after: bool,
+    },
     DeleteDocument { #[serde(rename = "notebookId")] notebook_id: String, #[serde(rename = "documentId")] document_id: String },
     SavePlugins { plugins: Vec<Plugin>, extensions: Option<ExtensionState> },
     SaveExtensions { extensions: Option<ExtensionState> },
@@ -299,16 +305,38 @@ fn notebook_references(nb: &Notebook) -> Result<BTreeSet<String>> {
     for d in &nb.documents { refs.extend(asset_references(&d.markdown)); }
     Ok(refs)
 }
+fn check_zip_count(count: usize) -> Result<()> {
+    if count > MAX_FILES { return Err("ZIP 文件数量过多".into()); }
+    Ok(())
+}
+fn zip_total(previous: u64, size: u64) -> Result<u64> {
+    let total = previous.checked_add(size).ok_or("ZIP 容量溢出")?;
+    if size > MAX_ASSET as u64 { return Err("ZIP 单个文件超过 32 MB".into()); }
+    if total > MAX_TOTAL { return Err("ZIP 解压内容超过 256 MB，请分笔记本导出".into()); }
+    Ok(total)
+}
 fn make_snippet(markdown: &str, needle_lower: &str) -> Option<String> {
     let lower = markdown.to_lowercase();
-    let prefix_chars = lower[..lower.find(needle_lower)?].chars().count();
-    let chars: Vec<char> = markdown.chars().collect();
-    let (start, end) = (prefix_chars.saturating_sub(36), (prefix_chars + needle_lower.chars().count() + 84).min(chars.len()));
-    let clean = chars[start..end].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let prefix = lower[..lower.find(needle_lower)?].chars().count();
+    let width = needle_lower.chars().count();
+    let len = markdown.chars().count();
+    let (first, last) = if lower.chars().count() == len {
+        (prefix, prefix + width)
+    } else {
+        // One original character can span multiple lowercase characters, e.g. İ → i + ◌̇.
+        let mut matched = markdown.chars().enumerate()
+            .flat_map(|(index, ch)| ch.to_lowercase().map(move |_| index))
+            .skip(prefix).take(width);
+        let first = matched.next()?;
+        (first, matched.last().unwrap_or(first) + 1)
+    };
+    let (start, end) = (first.saturating_sub(36), (last + 84).min(len));
+    let snippet = markdown.chars().skip(start).take(end - start).collect::<String>();
+    let clean = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     if start > 0 { out.push('…'); }
     out.push_str(&clean);
-    if end < chars.len() { out.push('…'); }
+    if end < len { out.push('…'); }
     Some(out.chars().take(280).collect())
 }
 
@@ -353,7 +381,10 @@ impl Storage {
         for r in refs {
             let name = asset_name(r)?;
             let target = checked_path(root, &Path::new("assets").join(name))?;
-            if root == self.root && target.exists() { continue; }
+            if root == self.root && target.exists() {
+                if require_all && !target.is_file() { return Err(format!("附件不是普通文件：{name}")); }
+                continue;
+            }
             let Some(bytes) = self.find_asset(r, locations)? else {
                 if require_all { return Err(format!("找不到笔记引用的附件：{name}")); }
                 continue;
@@ -366,6 +397,13 @@ impl Storage {
     }
     fn copy_assets(&self, notebook: &Notebook, root: &Path, locations: &Locations, require_all: bool) -> Result<()> {
         self.copy_asset_refs(&notebook_references(notebook)?, root, locations, require_all)
+    }
+    fn prepare_cover(&self, notebook_id: &str, cover: Option<&str>, locations: &Locations) -> Result<()> {
+        if let Some(reference) = cover_asset(cover)? {
+            let root = self.notebook_root(notebook_id, locations)?;
+            self.copy_asset_refs(&BTreeSet::from([reference.to_owned()]), &root, locations, true)?;
+        }
+        Ok(())
     }
     fn write_index(&self, index: &VaultIndex) -> Result<()> {
         atomic_write(&self.root.join("index.json"), &serde_json::to_vec(index).map_err(err)?)
@@ -437,10 +475,11 @@ impl Storage {
         let mut locations = self.locations()?;
         match op {
             VaultOp::CreateNotebook { id: nb_id, name, cover } => {
-                valid_id(&nb_id)?; cover_asset(cover.as_deref())?;
+                valid_id(&nb_id)?;
                 if name.len() > 1024 || index.notebooks.len() >= 1000 || index.notebooks.iter().any(|b| b.id == nb_id) {
                     return Err("笔记本标识重复、名称过长或数量超限".into());
                 }
+                self.prepare_cover(&nb_id, cover.as_deref(), &locations)?;
                 index.notebooks.push(NotebookIndex { id: nb_id, name, cover, documents: vec![] });
                 self.write_index(&index)?;
             }
@@ -452,14 +491,12 @@ impl Storage {
             }
             VaultOp::SetCover { notebook_id, cover } => {
                 valid_id(&notebook_id)?;
-                let asset = cover_asset(cover.as_deref())?.map(str::to_owned);
                 let book = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?;
-                if let Some(a) = asset {
-                    let root = self.notebook_root(&notebook_id, &locations)?;
-                    if root != self.root { self.copy_asset_refs(&BTreeSet::from([a]), &root, &locations, false)?; }
+                if book.cover != cover {
+                    self.prepare_cover(&notebook_id, cover.as_deref(), &locations)?;
+                    book.cover = cover;
+                    self.write_index(&index)?;
                 }
-                book.cover = cover;
-                self.write_index(&index)?;
             }
             VaultOp::DeleteNotebook { notebook_id } => {
                 valid_id(&notebook_id)?;
@@ -504,6 +541,21 @@ impl Storage {
                 self.write_index(&index)?;
                 if from_root == self.root && !from_root.join("notebooks").join(&from_notebook_id).join(".typepro-preserved").exists() {
                     let _ = fs::remove_file(from_root.join(document_path(&from_notebook_id, &document_id)));
+                }
+            }
+            VaultOp::ReorderDocument { notebook_id, document_id, target_id, after } => {
+                valid_id(&notebook_id)?; valid_id(&document_id)?; valid_id(&target_id)?;
+                let book = index.notebooks.iter_mut().find(|b| b.id == notebook_id).ok_or("笔记本不存在")?;
+                let docs = &mut book.documents;
+                let from = docs.iter().position(|d| d.id == document_id).ok_or("文档不存在")?;
+                let target = docs.iter().position(|d| d.id == target_id).ok_or("目标文档不存在")?;
+                // Removing a document before the insertion slot shifts that slot left by one.
+                let slot = target + usize::from(after);
+                let to = if from < slot { slot - 1 } else { slot };
+                if from != to {
+                    let doc = docs.remove(from);
+                    docs.insert(to, doc);
+                    self.write_index(&index)?;
                 }
             }
             VaultOp::DeleteDocument { notebook_id, document_id } => {
@@ -556,12 +608,14 @@ impl Storage {
         let mut hits: Vec<(u8, SearchHit)> = Vec::new();
         for book in &index.notebooks {
             let book_lower = book.name.to_lowercase();
-            let root = self.notebook_root(&book.id, &locations).unwrap_or_else(|_| self.root.clone());
+            let root = self.notebook_root(&book.id, &locations);
             for doc in &book.documents {
                 if needle.is_empty() { hits.push((0, make_hit(book, doc, String::new(), false))); continue; }
                 let (tm, bm) = (doc.title.to_lowercase().contains(&needle), book_lower.contains(&needle));
                 if tm || bm { hits.push((u8::from(!tm), make_hit(book, doc, String::new(), false))); continue; }
-                let Ok(path) = checked_path(&root, Path::new(&document_path(&book.id, &doc.id))) else { continue };
+                // An unavailable custom directory may have a stale copy in the default vault.
+                let Ok(root) = &root else { continue };
+                let Ok(path) = checked_path(root, Path::new(&document_path(&book.id, &doc.id))) else { continue };
                 let Ok(md) = read_limited(&path, MAX_DOC).and_then(|b| String::from_utf8(b).map_err(err)) else { continue };
                 if let Some(snippet) = make_snippet(&md, &needle) { hits.push((2, make_hit(book, doc, snippet, true))); }
             }
@@ -974,34 +1028,34 @@ impl Storage {
     }
     pub fn export(&self, notebook_id: Option<&str>, document_id: Option<&str>) -> Result<TransferFile> {
         let workspace = self.selection(notebook_id, document_id)?;
+        validate(&workspace)?;
+        let mut references = BTreeSet::new();
+        let mut files = 1; // manifest.json
+        for notebook in &workspace.notebooks {
+            files += notebook.documents.len();
+            references.extend(notebook_references(notebook)?);
+            check_zip_count(files + references.len())?;
+        }
         let manifest = Manifest { format: "local-notebook".into(), version: 1, notebooks: index_of(&workspace) };
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file("manifest.json", options).map_err(err)?;
-        zip.write_all(&serde_json::to_vec_pretty(&manifest).map_err(err)?).map_err(err)?;
-        let mut references = BTreeSet::new();
-        let mut total = 0usize;
+        let mut total = 0u64;
+        let mut write_file = |path: String, bytes: &[u8]| -> Result<()> {
+            total = zip_total(total, bytes.len() as u64)?;
+            zip.start_file(path, options).map_err(err)?;
+            zip.write_all(bytes).map_err(err)
+        };
+        write_file("manifest.json".into(), &serde_json::to_vec_pretty(&manifest).map_err(err)?)?;
         for notebook in &workspace.notebooks {
-            if let Some(reference) = cover_asset(notebook.cover.as_deref())? {
-                references.insert(reference.to_string());
-            }
             for doc in &notebook.documents {
-                total += doc.markdown.len();
-                zip.start_file(document_path(&notebook.id, &doc.id), options).map_err(err)?;
-                zip.write_all(doc.markdown.as_bytes()).map_err(err)?;
-                references.extend(asset_references(&doc.markdown));
+                write_file(document_path(&notebook.id, &doc.id), doc.markdown.as_bytes())?;
             }
         }
         let locations = self.locations()?;
         for reference in references {
             let name = asset_name(&reference)?;
             let bytes = self.asset_bytes(&reference, &locations)?;
-            total += bytes.len();
-            if total as u64 > MAX_TOTAL {
-                return Err("导出内容超过 256 MB，请分笔记本导出".into());
-            }
-            zip.start_file(format!("assets/{name}"), options).map_err(err)?;
-            zip.write_all(&bytes).map_err(err)?;
+            write_file(format!("assets/{name}"), &bytes)?;
         }
         let bytes = zip.finish().map_err(err)?.into_inner();
         if bytes.len() > MAX_TRANSFER {
@@ -1065,9 +1119,7 @@ impl Storage {
     }
     fn import_zip(&self, bytes: &[u8], workspace: &mut Workspace) -> Result<()> {
         let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("无法读取 ZIP：{e}"))?;
-        if zip.len() > MAX_FILES {
-            return Err("ZIP 文件数量过多".into());
-        }
+        check_zip_count(zip.len())?;
         let mut files = BTreeMap::new();
         let mut total = 0u64;
         for i in 0..zip.len() {
@@ -1082,10 +1134,7 @@ impl Storage {
                 return Err("ZIP 包含不安全路径".into());
             }
             if entry.is_dir() { continue; }
-            total = total.checked_add(entry.size()).ok_or("ZIP 容量溢出")?;
-            if entry.size() > MAX_ASSET as u64 || total > MAX_TOTAL {
-                return Err("ZIP 解压内容超过容量限制".into());
-            }
+            total = zip_total(total, entry.size())?;
             let mut data = vec![];
             entry.by_ref().take(MAX_ASSET as u64 + 1).read_to_end(&mut data).map_err(err)?;
             if data.len() as u64 != entry.size() {
@@ -1464,6 +1513,33 @@ mod tests {
         assert_eq!(fs::read(victim.path()).unwrap(), b"untouched");
     }
     #[test]
+    fn search_snippets_use_original_positions_after_lowercase_expansion() {
+        let text = format!("{}X", "İ".repeat(40));
+        assert_eq!(make_snippet(&text, "x"), Some(format!("…{}X", "İ".repeat(36))));
+        let text = format!("{}İ{}", "前".repeat(37), "后".repeat(85));
+        let expected = format!("…{}İ{}…", "前".repeat(36), "后".repeat(84));
+        for query in ["i", "i\u{307}", "\u{307}"] {
+            assert_eq!(make_snippet(&text, query).as_deref(), Some(expected.as_str()));
+        }
+        assert_eq!(make_snippet("中文\n  TypePro", "typepro").as_deref(), Some("中文 TypePro"));
+    }
+    #[test]
+    fn zip_limits_include_the_manifest_and_allow_exact_boundaries() {
+        let documents = 5000;
+        let assets = MAX_FILES - documents - 1;
+        assert!(check_zip_count(1 + documents + assets).is_ok());
+        assert!(check_zip_count(1 + documents + assets + 1).is_err());
+        let manifest = zip_total(0, 512).unwrap();
+        let mut total = manifest;
+        for _ in 0..7 {
+            total = zip_total(total, MAX_ASSET as u64).unwrap();
+        }
+        assert_eq!(zip_total(total, MAX_ASSET as u64 - manifest).unwrap(), MAX_TOTAL);
+        assert!(zip_total(total, MAX_ASSET as u64).is_err());
+        assert!(zip_total(0, MAX_ASSET as u64 + 1).is_err());
+        assert!(zip_total(u64::MAX, 1).is_err());
+    }
+    #[test]
     fn document_export_requires_a_valid_notebook_even_in_empty_workspace() {
         let (_dir, s) = store();
         let document = id();
@@ -1550,6 +1626,7 @@ mod tests {
         assert_eq!(s.load().unwrap(), w);
         let bundle = s.export(None, None).unwrap();
         let archive = ZipArchive::new(Cursor::new(&bundle.bytes)).unwrap();
+        assert_eq!(archive.len(), 3); // manifest, one document, one shared image
         assert_eq!(
             archive
                 .file_names()
@@ -1612,6 +1689,52 @@ mod tests {
             imported.notebooks[0].documents[0].markdown,
             w.notebooks[0].documents[0].markdown
         );
+    }
+    #[test]
+    fn notebook_mutations_require_only_new_cover_assets() {
+        let (_dir, s) = store();
+        let notebook_id = id();
+        let create = |path: &str| VaultOp::CreateNotebook {
+            id: notebook_id.clone(), name: "笔记".into(), cover: Some(path.into()),
+        };
+        let change = |path: &str| VaultOp::SetCover {
+            notebook_id: notebook_id.clone(), cover: Some(path.into()),
+        };
+        let missing = format!("../../assets/{}.png", id());
+        assert!(s.mutate_vault(create(&missing)).is_err());
+        assert!(s.load_vault_index().unwrap().notebooks.is_empty());
+
+        let asset = s.save_asset_protocol("cover.png", b"cover").unwrap();
+        s.mutate_vault(create(&asset.path)).unwrap();
+        assert!(s.mutate_vault(change(&missing)).is_err());
+        assert_eq!(s.load_vault_index().unwrap().notebooks[0].cover.as_ref(), Some(&asset.path));
+
+        let file = s.root.join("assets").join(asset_name(&asset.path).unwrap());
+        fs::remove_file(&file).unwrap();
+        s.mutate_vault(change(&asset.path)).unwrap();
+        s.mutate_vault(change("preset:2")).unwrap();
+        fs::create_dir(file).unwrap();
+        assert!(s.mutate_vault(change(&asset.path)).is_err());
+        assert_eq!(s.load_vault_index().unwrap().notebooks[0].cover.as_deref(), Some("preset:2"));
+    }
+    #[test]
+    #[cfg(not(mobile))]
+    fn custom_notebook_copies_new_cover_before_updating_index() {
+        let (_dir, s) = store();
+        let external = tempfile::tempdir().unwrap();
+        let w = sample();
+        s.save(&w).unwrap();
+        let notebook_id = &w.notebooks[0].id;
+        s.set_notebook_location(notebook_id, external.path().to_str()).unwrap();
+        let change = |path: &str| VaultOp::SetCover {
+            notebook_id: notebook_id.clone(), cover: Some(path.into()),
+        };
+        let asset = s.save_asset_protocol("cover.png", b"cover").unwrap();
+        s.mutate_vault(change(&asset.path)).unwrap();
+        let copied = external.path().join("assets").join(asset_name(&asset.path).unwrap());
+        assert_eq!(fs::read(copied).unwrap(), b"cover");
+        assert!(s.mutate_vault(change(&format!("../../assets/{}.png", id()))).is_err());
+        assert_eq!(s.load().unwrap().notebooks[0].cover.as_ref(), Some(&asset.path));
     }
     #[test]
     fn invalid_or_missing_cover_assets_do_not_replace_existing_notes() {
@@ -1881,7 +2004,10 @@ mod tests {
             .set_notebook_location(&book.id, external.path().to_str())
             .unwrap();
         let root = PathBuf::from(location.path);
+        assert_eq!(s.search_documents("离线笔记", 10, 0).unwrap().results.len(), 1);
         fs::remove_file(root.join(".typepro-notebook.json")).unwrap();
+        assert!(s.search_documents("离线笔记", 10, 0).unwrap().results.is_empty());
+        assert_eq!(s.search_documents("第一篇", 10, 0).unwrap().results.len(), 1);
         assert!(s.load().is_err());
         assert!(s.save(&Workspace::default()).is_err());
         assert!(!s.root.join("pending.json").exists());
@@ -2087,6 +2213,44 @@ mod tests {
             .unwrap_err()
             .contains("手机版"));
         assert!(!s.root.join("locations.json").exists());
+    }
+
+    #[test]
+    fn reorder_document_only_changes_the_chosen_notebooks_index() {
+        let (_dir, storage) = store();
+        let mut index = VaultIndex { notebooks: index_of(&sample()), ..VaultIndex::default() };
+        index.notebooks.extend(index_of(&sample()));
+        let first = index.notebooks[0].documents[0].clone();
+        let middle = DocumentIndex { id: id(), ..first.clone() };
+        let last = DocumentIndex { id: id(), ..first.clone() };
+        index.notebooks[0].documents.extend([middle.clone(), last.clone()]);
+        // No Markdown files exist. Pretty-printing also makes an unnecessary index rewrite observable.
+        let path = storage.root.join("index.json");
+        let original = serde_json::to_vec_pretty(&index).unwrap();
+        fs::write(&path, &original).unwrap();
+        let reorder = |source: &str, target: &str, after: bool| {
+            let op = serde_json::from_value(serde_json::json!({
+                "op": "reorderDocument", "notebookId": index.notebooks[0].id,
+                "documentId": source, "targetId": target, "after": after,
+            })).unwrap();
+            storage.mutate_vault(op)
+        };
+        let other = &index.notebooks[1].documents[0].id;
+        assert!(reorder(other, &first.id, false).is_err());
+        assert!(reorder(&first.id, other, true).is_err());
+        assert!(reorder(&first.id, "invalid", true).is_err());
+        reorder(&first.id, &first.id, true).unwrap();
+        reorder(&first.id, &middle.id, false).unwrap();
+        reorder(&last.id, &middle.id, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut expected = index.notebooks.clone();
+        expected[0].documents.rotate_left(1);
+        assert_eq!(reorder(&first.id, &last.id, true).unwrap().notebooks, expected);
+        assert_eq!(storage.load_vault_index().unwrap().notebooks, expected);
+        reorder(&first.id, &middle.id, false).unwrap();
+        assert_eq!(storage.load_vault_index().unwrap().notebooks, index.notebooks);
+        assert!(!storage.root.join("notebooks").exists());
     }
 
     #[test]

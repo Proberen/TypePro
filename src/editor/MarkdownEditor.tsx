@@ -1,17 +1,18 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, GripVertical, Trash2, X } from 'lucide-react';
-import { Slice } from 'prosemirror-model';
-import { EditorState, TextSelection } from 'prosemirror-state';
+import { Fragment, Slice } from 'prosemirror-model';
+import { EditorState, TextSelection, type SelectionBookmark } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
 import type { EditorMode } from '../lib/types';
 import { mountCodeEditor, type CodeEditorHandle } from './CodeMirrorEditor';
 import EditorToolbar, { TableDialog, trapDialogKeys, type ToolbarActiveState } from './EditorToolbar';
 import FindBar from './FindBar';
 import SlashMenu from './SlashMenu';
-import { changeSourceFormat, headingSourceOffsets, type EditorCommand } from './commands';
+import { changeSourceFormat, parseSourceHeadings, type EditorCommand } from './commands';
 import { docPlainText, extractHeadings, parseClipboardText, parseMarkdown, serializeMarkdown, serializeSliceMarkdown, type EditorHeading } from './markdown';
 import { buildNodeViews } from './nodeviews';
-import { buildEditorPlugins, deleteBlockAt, executeEditorCommand, findPluginKey, inspectToolbarState, moveBlockByStep, moveBlockToIndex } from './plugins';
+import { buildEditorPlugins, deleteBlockAt, executeEditorCommand, findPluginKey, computeMatches, inspectToolbarState, moveBlockByStep, moveBlockToIndex, nextMatchIndex, replaceFindMatches } from './plugins';
+import { paragraphAtBoundary } from './paragraph-boundary';
 import { sanitizeLinkHref } from './schema';
 import './editor.css';
 
@@ -19,9 +20,11 @@ const FlowDesigner = lazy(() => import('../flow/FlowDesigner'));
 
 export type { EditorHeading };
 export interface EditorHandle {
+  readonly documentId: string;
   insertText(text: string): void;
   focus(): void;
   prepareModeChange(): void;
+  loadMarkdown(markdown: string): void;
   getValue(): string;
   getSelection(): string;
   executeCommand(id: string): void;
@@ -36,8 +39,7 @@ export interface MarkdownEditorProps {
   mode: EditorMode;
   theme?: 'light' | 'dark';
   onChange: (markdown: string, edit?: { beforePlain: string; afterPlain: string; history?: 'undo' | 'redo' }) => void;
-  onReady?: (api: EditorHandle) => void;
-  onRequestFindSource?: () => void;
+  onReady?: (api: EditorHandle | null) => void;
   onHeadingsChange?: (headings: EditorHeading[]) => void;
   onActiveHeadingChange?: (id: string) => void;
   onError?: (error: string) => void;
@@ -56,19 +58,6 @@ const TABLE_ACTIONS: ([string, string, boolean?] | null)[] = [
   ['table-del', '删表', true],
 ];
 
-function parseSourceHeadings(markdown: string): EditorHeading[] {
-  return headingSourceOffsets(markdown).map((offset, index) => {
-    const end = markdown.indexOf('\n', offset);
-    const line = markdown.slice(offset, end === -1 ? undefined : end).trim();
-    const atx = line.match(/^#{1,6}\s+(.+?)(?:\s+#+\s*)?$/);
-    if (atx) return { id: `heading-${index}`, text: atx[1].trim(), level: line.match(/^#+/)![0].length };
-    const nextStart = end === -1 ? markdown.length : end + 1;
-    const nextEnd = markdown.indexOf('\n', nextStart);
-    const nextLine = markdown.slice(nextStart, nextEnd === -1 ? undefined : nextEnd).trim();
-    return { id: `heading-${index}`, text: line, level: /^=+/.test(nextLine) ? 1 : 2 };
-  });
-}
-
 export default function MarkdownEditor(props: MarkdownEditorProps) {
   const propsRef = useRef(props); propsRef.current = props;
   const pmMountRef = useRef<HTMLDivElement>(null);
@@ -77,8 +66,10 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const sourceCmRef = useRef<CodeEditorHandle | null>(null);
-  const loadedDocId = useRef('');
+  const uploads = useRef(new Set<{ bookmark: SelectionBookmark }>());
+  const sourceHits = useRef<{ from: number; to: number }[]>([]);
   const rawMarkdownRef = useRef(props.markdown);
+  const loadedMarkdownRef = useRef(props.markdown);
   const dirtyRef = useRef(false);
   const prevPlainRef = useRef('');
   const headingsRef = useRef<EditorHeading[]>([]);
@@ -97,6 +88,9 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   const [linkDialog, setLinkDialog] = useState<{ label: string; url: string; error: string } | null>(null);
   const [flow, setFlow] = useState<{ source: string; commit: (next: string) => void } | null>(null);
   const [find, setFind] = useState({ open: false, replace: false, query: '', replacement: '', caseSensitive: false, index: 0, total: 0 });
+  const findRef = useRef(find);
+  findRef.current = find;
+  const scrollRatio = useRef<number | null>(null);
 
   const syncHeadings = (next: EditorHeading[]) => {
     const prev = headingsRef.current;
@@ -106,14 +100,33 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   };
 
   const currentMarkdown = () => {
-    if (propsRef.current.mode === 'source' && sourceCmRef.current) return sourceCmRef.current.getValue();
     if (!dirtyRef.current) return rawMarkdownRef.current;
     return viewRef.current ? serializeMarkdown(viewRef.current.state.doc) : rawMarkdownRef.current;
+  };
+
+  // A close or save can collect the editor again before React commits new props.
+  const loadMarkdown = (markdown: string) => {
+    const view = viewRef.current;
+    if (!view || !pluginsRef.current) return;
+    loadedMarkdownRef.current = markdown;
+    if (markdown === currentMarkdown()) return;
+    clearTimeout(changeTimer.current);
+    uploads.current.clear();
+    const doc = parseMarkdown(markdown);
+    sourceCmRef.current?.setValue(markdown);
+    rawMarkdownRef.current = markdown;
+    dirtyRef.current = false;
+    prevPlainRef.current = docPlainText(doc);
+    view.updateState(EditorState.create({ doc, plugins: pluginsRef.current }));
+    docListenersRef.current.forEach((fn) => fn(doc));
+    syncHeadings(sourceCmRef.current ? parseSourceHeadings(markdown) : extractHeadings(doc));
+    setBlockHandle(null); setSlash(null);
   };
 
   const emitChange = (view: EditorView, history?: 'undo' | 'redo') => {
     const md = serializeMarkdown(view.state.doc);
     rawMarkdownRef.current = md;
+    dirtyRef.current = false;
     const edit = propsRef.current.trackEdits
       ? (() => { const afterPlain = docPlainText(view.state.doc); const e = { beforePlain: prevPlainRef.current, afterPlain, history }; prevPlainRef.current = afterPlain; return e; })()
       : undefined;
@@ -121,16 +134,34 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     syncHeadings(extractHeadings(view.state.doc));
   };
 
-  const openFind = (replace: boolean, initialQuery?: string) =>
+  const openFind = (replace: boolean, initialQuery?: string) => {
+    setSlash(null);
     setFind((f) => ({ ...f, open: true, replace: replace && propsRef.current.mode !== 'read', query: initialQuery ?? f.query }));
+  };
 
-  const uploadImages = (v: EditorView, fileList?: FileList | null) => {
+  const uploadImages = (v: EditorView, fileList?: FileList | null, drop?: DragEvent, useFilename = false) => {
     if (!v.editable) return false;
     const files = [...(fileList || [])].filter((f) => f.type.startsWith('image/'));
     if (!files.length) return false;
+    const hit = drop && v.posAtCoords({ left: drop.clientX, top: drop.clientY });
+    const selection = hit ? TextSelection.near(v.state.doc.resolve(hit.pos)) : v.state.selection;
+    const upload = { bookmark: selection.getBookmark() };
+    uploads.current.add(upload);
     void Promise.all(files.map((f) => propsRef.current.saveAsset(f)))
-      .then((assets) => { for (const a of assets) executeEditorCommand(v, 'image-insert', { url: a.path, label: '' }); })
-      .catch((e) => propsRef.current.onError?.(String(e)));
+      .then((assets) => {
+        if (!uploads.current.has(upload) || viewRef.current !== v || !v.editable || propsRef.current.mode !== 'edit') return;
+        let target = upload.bookmark.resolve(v.state.doc);
+        // Never replace new typing that landed inside the original selection during upload.
+        if (!target.empty && !target.content().eq(selection.content())) target = TextSelection.near(target.$to);
+        const images = assets.map((a, i) => v.state.schema.nodes.image.create({ src: a.path, alt: useFilename ? files[i].name : '' }));
+        const tr = v.state.tr;
+        const slice = new Slice(Fragment.fromArray(images), 0, 0);
+        if (target.eq(v.state.selection)) tr.replaceSelection(slice);
+        else tr.replaceRange(target.from, target.to, slice);
+        v.dispatch(tr);
+      })
+      .catch((e) => { if (uploads.current.has(upload)) propsRef.current.onError?.(String(e)); })
+      .finally(() => uploads.current.delete(upload));
     return true;
   };
 
@@ -139,9 +170,12 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     if (propsRef.current.mode === 'source') {
       const cm = sourceCmRef.current;
       if (!cm) return;
-      const val = cm.getValue(), sel = cm.getSelection(), idx = val.indexOf(sel);
-      const changed = changeSourceFormat(val, idx >= 0 ? idx : val.length, idx >= 0 ? idx + sel.length : val.length, id);
-      if (changed) cm.setValue(changed.text);
+      const val = cm.getValue(), { from, to } = cm.getSelectionRange();
+      const changed = changeSourceFormat(val, from, to, id);
+      if (changed) {
+        cm.replaceRange(0, val.length, changed.text);
+        cm.selectRange(changed.start, changed.end);
+      }
       return;
     }
     const view = viewRef.current;
@@ -163,13 +197,15 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       onBlockHover: (info) => {
         if (!info || !surfaceRef.current) return;
         const box = surfaceRef.current.getBoundingClientRect();
-        setBlockHandle((p) => ({ pos: info.pos, top: info.rect.top - box.top + surfaceRef.current!.scrollTop + 4, left: Math.max(4, info.rect.left - box.left - 28), menuOpen: p?.pos === info.pos ? p.menuOpen : false }));
+        const top = info.rect.top - box.top + surfaceRef.current.scrollTop + 4;
+        const left = Math.max(4, info.rect.left - box.left - 28);
+        setBlockHandle((p) => p?.pos === info.pos && p.top === top && p.left === left
+          ? p : { pos: info.pos, top, left, menuOpen: p?.pos === info.pos && p.menuOpen });
       },
     });
     pluginsRef.current = plugins;
 
     const doc = parseMarkdown(propsRef.current.markdown);
-    loadedDocId.current = propsRef.current.documentId;
     rawMarkdownRef.current = propsRef.current.markdown;
     dirtyRef.current = false;
     prevPlainRef.current = docPlainText(doc);
@@ -191,15 +227,19 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
       clipboardTextSerializer: (slice) => serializeSliceMarkdown(slice),
       clipboardTextParser: (text, $context, plain) => parseClipboardText(text, $context, plain),
       handlePaste: (v, e) => uploadImages(v, e.clipboardData?.files) && (e.preventDefault(), true),
-      handleDrop: (v, e) => uploadImages(v, e.dataTransfer?.files) && (e.preventDefault(), true),
+      handleDrop: (v, e) => uploadImages(v, e.dataTransfer?.files, e) && (e.preventDefault(), true),
       dispatchTransaction(tr) {
-        const nextState = view.state.apply(tr);
+        const { state: nextState, transactions } = view.state.applyTransaction(tr);
+        for (const upload of uploads.current) {
+          for (const step of transactions) upload.bookmark = upload.bookmark.map(step.mapping);
+        }
         view.updateState(nextState);
         const tb = inspectToolbarState(nextState);
-        setToolbar({ heading: tb.heading, fontFamily: tb.fontFamily, bold: tb.bold, italic: tb.italic, strike: tb.strike, list: tb.list });
+        setToolbar((prev) => prev.heading === tb.heading && prev.fontFamily === tb.fontFamily && prev.bold === tb.bold &&
+          prev.italic === tb.italic && prev.strike === tb.strike && prev.list === tb.list ? prev : tb);
         setInTable(tb.inTable);
         const fs = findPluginKey.getState(nextState);
-        if (fs) setFind((f) => (f.total === fs.matches.length && f.index === fs.index ? f : { ...f, total: fs.matches.length, index: fs.index }));
+        if (fs && !sourceCmRef.current) setFind((f) => (f.total === fs.matches.length && f.index === fs.index ? f : { ...f, total: fs.matches.length, index: fs.index }));
         if (tr.docChanged) {
           docListenersRef.current.forEach((fn) => fn(nextState.doc));
           dirtyRef.current = true;
@@ -211,8 +251,9 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     viewRef.current = view;
 
     propsRef.current.onReady?.({
+      documentId: propsRef.current.documentId,
       insertText(text) {
-        if (propsRef.current.mode === 'source' && sourceCmRef.current) return sourceCmRef.current.setValue(sourceCmRef.current.getValue() + text);
+        if (propsRef.current.mode === 'source' && sourceCmRef.current) return sourceCmRef.current.insertText(text);
         if (!view.editable) return;
         const parsed = parseMarkdown(text);
         if (parsed.childCount === 1 && parsed.firstChild?.type.name === 'paragraph') {
@@ -222,72 +263,119 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
         }
       },
       focus: () => (propsRef.current.mode === 'source' ? sourceCmRef.current?.focus() : view.focus()),
-      prepareModeChange: () => { clearTimeout(changeTimer.current); if (dirtyRef.current && propsRef.current.mode !== 'source') emitChange(view); },
+      prepareModeChange: () => {
+        const surface = surfaceRef.current;
+        if (surface) scrollRatio.current = surface.scrollTop / Math.max(1, surface.scrollHeight - surface.clientHeight);
+        clearTimeout(changeTimer.current);
+        if (dirtyRef.current) emitChange(view);
+      },
       getValue: currentMarkdown,
+      loadMarkdown,
       getSelection: () => propsRef.current.mode === 'source' ? (sourceCmRef.current?.getSelection() || '') : view.state.doc.textBetween(view.state.selection.from, view.state.selection.to, '\n'),
       executeCommand: runCommand,
       findBodyText: (q) => openFind(false, q),
       getHeadings: () => headingsRef.current,
       scrollToHeading: (id) => {
         const idx = Number(id.replace('heading-', ''));
-        if (Number.isInteger(idx)) mount.querySelectorAll('h1,h2,h3,h4,h5,h6')[idx]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (!Number.isInteger(idx)) return;
+        const cm = sourceCmRef.current;
+        if (cm) {
+          const offset = parseSourceHeadings(cm.getValue())[idx]?.offset;
+          if (offset !== undefined) {
+            cm.selectRange(offset, offset);
+            propsRef.current.onActiveHeadingChange?.(id);
+          }
+        } else mount.querySelectorAll('h1,h2,h3,h4,h5,h6')[idx]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       },
     });
-    return () => { clearTimeout(changeTimer.current); view.destroy(); viewRef.current = null; };
+    return () => {
+      clearTimeout(changeTimer.current);
+      uploads.current.clear();
+      propsRef.current.onReady?.(null);
+      view.destroy();
+      viewRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
-    const view = viewRef.current;
-    if (!view || !pluginsRef.current) return;
-    const isNewDoc = loadedDocId.current !== props.documentId;
-    if (!isNewDoc && props.markdown === rawMarkdownRef.current) return;
-    clearTimeout(changeTimer.current);
-    const doc = parseMarkdown(props.markdown);
-    loadedDocId.current = props.documentId;
-    rawMarkdownRef.current = props.markdown;
-    dirtyRef.current = false;
-    prevPlainRef.current = docPlainText(doc);
-    view.updateState(EditorState.create({ doc, plugins: pluginsRef.current }));
-    docListenersRef.current.forEach((fn) => fn(doc));
-    syncHeadings(extractHeadings(doc));
-    setBlockHandle(null); setSlash(null);
-    if (surfaceRef.current && isNewDoc) surfaceRef.current.scrollTop = 0;
-  }, [props.documentId, props.markdown]);
+    if (props.markdown !== loadedMarkdownRef.current) loadMarkdown(props.markdown);
+  }, [props.markdown]);
 
   useEffect(() => {
     const view = viewRef.current;
+    setSlash(null);
+    if (props.mode !== 'edit') uploads.current.clear();
     if (view && props.mode !== 'source') {
       const editable = props.mode === 'edit';
       view.setProps({ editable: () => editable });
-      view.updateState(view.state);
       editableListenersRef.current.forEach((fn) => fn(editable));
+      syncHeadings(extractHeadings(view.state.doc));
+      return;
     }
-    if (props.mode !== 'source') { sourceCmRef.current?.destroy(); sourceCmRef.current = null; return; }
     const host = sourceMountRef.current;
-    if (!host) return;
+    if (!host || !view) return;
     const initial = currentMarkdown();
+    let sourceEdited = false;
     const cm = mountCodeEditor(host, {
       value: initial, language: 'markdown', lineWrapping: true, onFormatError: props.onError,
-      onChange(next) { rawMarkdownRef.current = next; dirtyRef.current = true; propsRef.current.onChange(next); syncHeadings(parseSourceHeadings(next)); },
+      onChange(next) {
+        sourceEdited = true;
+        rawMarkdownRef.current = next;
+        propsRef.current.onChange(next);
+        syncHeadings(parseSourceHeadings(next));
+        const f = findRef.current;
+        if (f.open) {
+          sourceHits.current = computeMatches(next, f.query, f.caseSensitive);
+          const total = sourceHits.current.length;
+          setFind((prev) => ({ ...prev, total, index: Math.min(prev.index, Math.max(0, total - 1)) }));
+        }
+      },
     });
     sourceCmRef.current = cm;
     syncHeadings(parseSourceHeadings(initial));
     return () => {
-      const latest = cm.getValue();
       cm.destroy(); sourceCmRef.current = null;
-      if (view && latest !== serializeMarkdown(view.state.doc)) {
-        rawMarkdownRef.current = latest;
-        view.updateState(EditorState.create({ doc: parseMarkdown(latest), plugins: pluginsRef.current! }));
+      if (viewRef.current === view && sourceEdited) {
+        const doc = parseMarkdown(rawMarkdownRef.current);
+        prevPlainRef.current = docPlainText(doc);
+        view.updateState(EditorState.create({ doc, plugins: pluginsRef.current! }));
+        docListenersRef.current.forEach((fn) => fn(doc));
       }
     };
   }, [props.mode]);
 
   useEffect(() => {
-    const view = viewRef.current;
-    if (view) view.dispatch(view.state.tr.setMeta(findPluginKey, { query: find.open ? find.query : '', caseSensitive: find.caseSensitive, index: 0 }));
-  }, [find.open, find.query, find.caseSensitive]);
+    const surface = surfaceRef.current, ratio = scrollRatio.current;
+    scrollRatio.current = null;
+    if (!surface || ratio === null || (find.open && find.query)) return;
+    const frame = requestAnimationFrame(() => { surface.scrollTop = ratio * (surface.scrollHeight - surface.clientHeight); });
+    return () => cancelAnimationFrame(frame);
+  }, [props.mode]);
+
+  useEffect(() => {
+    const view = viewRef.current, cm = sourceCmRef.current;
+    const query = find.open ? find.query : '';
+    if (cm) {
+      const hits = computeMatches(cm.getValue(), query, find.caseSensitive);
+      sourceHits.current = hits;
+      setFind((f) => ({ ...f, index: 0, total: hits.length }));
+      if (hits.length) cm.selectRange(hits[0].from, hits[0].to);
+    } else if (view) {
+      view.dispatch(view.state.tr.setMeta(findPluginKey, { query, caseSensitive: find.caseSensitive, index: 0 }));
+      if (query) view.dom.querySelector('.tp-find-hit.is-current')?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [find.open, find.query, find.caseSensitive, props.mode, props.markdown]);
 
   const stepFind = (delta: 1 | -1) => {
+    const cm = sourceCmRef.current;
+    if (cm) {
+      const hits = sourceHits.current;
+      if (!hits.length) return;
+      const index = (find.index + delta + hits.length) % hits.length;
+      cm.selectRange(hits[index].from, hits[index].to);
+      setFind((f) => ({ ...f, index }));
+      return;
+    }
     const view = viewRef.current, fs = view && findPluginKey.getState(view.state);
     if (!view || !fs?.matches.length) return;
     const nextIdx = (fs.index + delta + fs.matches.length) % fs.matches.length, hit = fs.matches[nextIdx];
@@ -295,12 +383,28 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   };
 
   const replaceFind = (all: boolean) => {
-    const view = viewRef.current, fs = view?.editable ? findPluginKey.getState(view.state) : null;
-    if (!view || !fs?.matches.length) return;
-    let tr = view.state.tr;
-    if (all) for (let i = fs.matches.length - 1; i >= 0; i--) tr = tr.insertText(find.replacement, fs.matches[i].from, fs.matches[i].to);
-    else if (fs.matches[fs.index]) tr = tr.insertText(find.replacement, fs.matches[fs.index].from, fs.matches[fs.index].to);
-    view.dispatch(tr.scrollIntoView());
+    if (props.mode === 'read') return;
+    const cm = sourceCmRef.current;
+    if (cm) {
+      const hits = sourceHits.current;
+      const current = hits[find.index];
+      if (!current) return;
+      cm.replaceMatches(all ? hits : [current], find.replacement);
+      const remaining = sourceHits.current;
+      if (remaining.length) {
+        const end = current.from + find.replacement.length;
+        const index = all ? 0 : nextMatchIndex(remaining, end);
+        cm.selectRange(remaining[index].from, remaining[index].to);
+        setFind((f) => ({ ...f, index }));
+      }
+      return;
+    }
+    const view = viewRef.current;
+    if (!view?.editable) return;
+    const tr = replaceFindMatches(view.state, find.replacement, all);
+    if (!tr) return;
+    view.dispatch(tr);
+    view.dom.querySelector('.tp-find-hit.is-current')?.scrollIntoView({ block: 'nearest' });
   };
 
   const handleSlashPick = (cmd: EditorCommand) => {
@@ -311,12 +415,23 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
   };
 
   const handleScroll = () => {
-    if (!pmMountRef.current || !surfaceRef.current || !propsRef.current.onActiveHeadingChange) return;
+    if (!propsRef.current.documentOutline || sourceCmRef.current || !pmMountRef.current || !surfaceRef.current || !propsRef.current.onActiveHeadingChange) return;
     const top = surfaceRef.current.getBoundingClientRect().top + 96;
-    let active = '';
-    pmMountRef.current.querySelectorAll('h1,h2,h3,h4,h5,h6').forEach((el, i) => { if (el.getBoundingClientRect().top <= top) active = `heading-${i}`; });
-    if (active) propsRef.current.onActiveHeadingChange(active);
+    const headings = pmMountRef.current.querySelectorAll('h1,h2,h3,h4,h5,h6');
+    let low = 0, high = headings.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (headings[mid].getBoundingClientRect().top <= top) low = mid + 1;
+      else high = mid;
+    }
+    propsRef.current.onActiveHeadingChange(low ? `heading-${low - 1}` : '');
   };
+
+  useEffect(() => {
+    if (!props.documentOutline) return;
+    const frame = requestAnimationFrame(handleScroll);
+    return () => cancelAnimationFrame(frame);
+  }, [!!props.documentOutline, props.mode]);
 
   const runBlockOp = (op: (state: EditorState, pos: number) => ReturnType<typeof deleteBlockAt>) => {
     const v = viewRef.current;
@@ -369,27 +484,53 @@ export default function MarkdownEditor(props: MarkdownEditorProps) {
     window.addEventListener('pointerup', onUp);
   };
 
+  const handleSurfaceDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const view = viewRef.current;
+    if (propsRef.current.mode !== 'edit' || !view?.editable) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    const pmRoot = pmMountRef.current?.querySelector('.ProseMirror') as HTMLElement | null;
+    if (target !== surfaceRef.current && target !== pmMountRef.current && target !== pmRoot) return;
+    e.preventDefault();
+    const doc = view.state.doc;
+    let insertPos = doc.content.size;
+    if (pmRoot) {
+      const children = Array.from(pmRoot.children) as HTMLElement[];
+      let docOffset = 0;
+      for (let i = 0; i < children.length && i < doc.childCount; i++) {
+        const child = doc.child(i);
+        const rect = children[i].getBoundingClientRect();
+        if (e.clientY < rect.top) { insertPos = docOffset; break; }
+        if (e.clientY <= rect.bottom) return;
+        docOffset += child.nodeSize;
+      }
+    }
+    const prev = doc.resolve(insertPos).nodeBefore;
+    const tr = paragraphAtBoundary(view.state, insertPos, prev?.type.name === 'paragraph' && !prev.content.size ? -1 : 1, true);
+    if (!tr) return;
+    view.dispatch(tr);
+    view.focus();
+  };
+
   return (
     <section className={`markdown-editor mode-${props.mode}`}>
       <input ref={fileRef} type="file" accept="image/*" hidden onChange={(e) => {
-        const file = e.target.files?.[0]; e.target.value = '';
-        if (file && viewRef.current) {
-          void props.saveAsset(file).then((a) => viewRef.current && executeEditorCommand(viewRef.current, 'image-insert', { url: a.path, label: file.name })).catch((err) => props.onError?.(String(err)));
-        }
+        if (viewRef.current) uploadImages(viewRef.current, e.target.files, undefined, true);
+        e.target.value = '';
       }} />
       {props.mode === 'edit' && (
         <EditorToolbar active={toolbar} onCommand={runCommand} onStyle={(style) => { if (viewRef.current) { executeEditorCommand(viewRef.current, 'style', { style }); viewRef.current.focus(); } }} />
       )}
-      <FindBar open={find.open} showReplace={find.replace} canReplace={props.mode === 'edit'} query={find.query} replacement={find.replacement}
+      <FindBar open={find.open} showReplace={find.replace} canReplace={props.mode !== 'read'} query={find.query} replacement={find.replacement}
         caseSensitive={find.caseSensitive} currentIndex={find.index} total={find.total}
         onQueryChange={(query) => setFind((f) => ({ ...f, query }))} onReplacementChange={(replacement) => setFind((f) => ({ ...f, replacement }))}
         onToggleCase={() => setFind((f) => ({ ...f, caseSensitive: !f.caseSensitive }))} onToggleReplace={() => setFind((f) => ({ ...f, replace: !f.replace }))}
         onStep={stepFind} onReplaceCurrent={() => replaceFind(false)} onReplaceAll={() => replaceFind(true)}
-        onClose={() => { setFind((f) => ({ ...f, open: false })); viewRef.current?.focus(); }} />
+        onClose={() => { setFind((f) => ({ ...f, open: false })); (sourceCmRef.current ?? viewRef.current)?.focus(); }} />
       <div className="editor-body-flex">
         {props.documentTools}
         {props.documentOutline}
-        <div ref={surfaceRef} className="editor-surface" onScroll={handleScroll} onMouseLeave={() => setBlockHandle((p) => (p?.menuOpen ? p : null))}>
+        <div ref={surfaceRef} className="editor-surface" onScroll={handleScroll} onDoubleClick={handleSurfaceDoubleClick} onMouseLeave={() => setBlockHandle((p) => (p?.menuOpen ? p : null))}>
           {props.mode === 'edit' && inTable && (
             <div className="tp-table-bar" role="toolbar" aria-label="表格操作" onMouseDown={(e) => e.preventDefault()}>
               {TABLE_ACTIONS.map((a, i) => a ? <button key={a[0]} type="button" className={a[2] ? 'danger-text' : undefined} onClick={() => runCommand(a[0])}>{a[1]}</button> : <span key={i} className="tool-separator" />)}

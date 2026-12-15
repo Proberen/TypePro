@@ -181,6 +181,39 @@ test('list editing commands: first-item Tab independent indent, Shift-Tab outden
   assert.equal(enterState.doc.child(0).child(0).attrs.indent, 1);
 });
 
+test('two Backspaces on a new list item restore the previous line and caret', () => {
+  for (const md of ['1. **第一项**', '7. 第一项\n8. 下文', '- [x] 已完成', '> 1. 引用']) {
+    let state = makeState(md);
+    const apply = cmd => cmd(state, tr => { state = state.apply(tr); });
+    const original = state.doc;
+    const end = state.selection.$from.end();
+    state = state.apply(state.tr.setSelection(TextSelection.create(original, end)));
+    assert.ok(apply(listEnterCommand));
+    const withItem = state.doc;
+    assert.ok(apply(listBackspaceCommand));
+    const blank = state;
+    assert.equal(blank.selection.$from.parent.content.size, 0);
+    assert.equal(inspectToolbarState(blank).list, '');
+
+    assert.ok(apply(listBackspaceCommand));
+    assert.ok(state.doc.eq(original), md);
+    assert.equal(state.selection.$cursor.pos, end);
+    assert.ok(apply(undo));
+    assert.ok(state.doc.eq(blank.doc) && state.selection.eq(blank.selection));
+    assert.ok(apply(undo));
+    assert.ok(state.doc.eq(withItem));
+    assert.ok(apply(redo) && apply(redo));
+    assert.ok(state.doc.eq(original));
+    assert.equal(state.selection.$cursor.pos, end);
+  }
+});
+
+test('list Backspace leaves a non-empty paragraph after a list to the normal keymap', () => {
+  let state = makeState('1. 第一项\n\n正文');
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, state.doc.firstChild.nodeSize + 1)));
+  assert.equal(listBackspaceCommand(state), false);
+});
+
 test('block reorder up/down and delete (inserts blank paragraph when deleting last block)', () => {
   let state = makeState('# 标题\n\n```js\n1\n```\n');
   const codePos = state.doc.child(0).nodeSize;
@@ -301,7 +334,7 @@ test('exhaustive command stability: every editor command executes cleanly and su
     ['frontmatter', /^---\ntitle:/m],
     ['footnote', /\[\^1\][\s\S]*\[\^1\]: 补充说明。/],
     ['break', /  \n/],
-    ['escape', /\*原样显示的星号\*/],
+    ['escape', /\\\*原样显示的星号\\\*/],
     ['link-insert', /\[示例\]\(https:\/\/example\.com\)/, { url: 'https://example.com', label: '示例' }],
     ['image-insert', /!\[图\]\(\.\.\/\.\.\/assets\/a\.png\)/, { url: '../../assets/a.png', label: '图' }],
   ]) {
@@ -465,19 +498,19 @@ test('inline HTML marks (strong/em/del/code/a) in lists & paragraphs parse clean
     '   - **workflow（prompt chaining）**：把任务拆解',
   ].join('\n');
   const srcDoc = parseMarkdown(srcMd);
-  let boldStart = 0, boldEnd = 0, listStart = 0, listEnd = 0;
+  let boldStart = 0, boldEnd = 0, listStart = 0;
   srcDoc.descendants((n, pos) => {
     if (n.isText && n.text === '构建块' && n.marks.some((m) => m.type.name === 'strong')) {
       boldStart = pos; boldEnd = pos + n.nodeSize;
     }
-    if (n.type.name === 'ordered_list') { listStart = pos + 2; listEnd = pos + n.nodeSize - 2; }
+    if (n.type.name === 'ordered_list') listStart = pos + 3;
   });
   // Inline selection inside nested bullet item -> clean inline Markdown (no spurious outer list wrapper)
   const inlineSlice = TextSelection.create(srcDoc, boldStart, boldEnd + 5).content();
   assert.equal(serializeSliceMarkdown(inlineSlice), '**构建块**：通过检索');
 
   // Nested list selection -> clean Markdown list source
-  const listSlice = TextSelection.create(srcDoc, listStart + 1, listEnd - 1).content();
+  const listSlice = TextSelection.create(srcDoc, listStart, TextSelection.atEnd(srcDoc).to).content();
   const copiedListMd = serializeSliceMarkdown(listSlice);
   assert.match(copiedListMd, /^3\. 构建块/m);
   assert.match(copiedListMd, /- \*\*构建块\*\*：通过检索/m);

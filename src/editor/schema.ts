@@ -38,9 +38,12 @@ export function parseInlineStyle(style: string) {
   return sanitizeTextStyle({ color, fontFamily });
 }
 
-export function sanitizeLinkHref(href: string): string {
+export function sanitizeLinkHref(href: string, source: 'input' | 'document' = 'input'): string {
   const t = (href || '').trim();
-  return /^(?:https?:\/\/|mailto:|#|\/|\.\.\/)/i.test(t) ? t : '';
+  if (/[\x00-\x1f\x7f]|^[/\\]{2}/.test(t)) return '';
+  if (/^(?:https?:\/\/|mailto:|#|\/|\.\.\/)/i.test(t)) return t;
+  // Keep relative paths from documents and pasted content, never a scheme in the first segment.
+  return source === 'document' && !/^(?:\\|[^/?#]*:)/.test(t) ? t : '';
 }
 
 export function tableMarkdown(rows: number, columns: number): string {
@@ -110,7 +113,9 @@ const nodes: Record<string, NodeSpec> = {
       getAttrs: (d) => {
         const el = d as HTMLElement;
         const cb = el.querySelector<HTMLInputElement>(':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]');
-        return { indent: clampIndent(attrOf(d, 'data-typepro-indent')), checked: cb ? cb.checked : null };
+        const task = attrOf(d, 'data-task');
+        const checked = cb ? cb.checked : task === 'checked' ? true : task === 'unchecked' ? false : null;
+        return { indent: clampIndent(attrOf(d, 'data-typepro-indent')), checked };
       },
     }],
     toDOM(n) {
@@ -232,7 +237,7 @@ const marks: Record<string, MarkSpec> = {
     inclusive: false, attrs: { href: { default: '' }, title: { default: null } },
     parseDOM: [{
       tag: 'a[href]',
-      getAttrs: (d) => { const href = sanitizeLinkHref(attrOf(d, 'href')); return href ? { href, title: (d as HTMLElement).getAttribute('title') || null } : false; },
+      getAttrs: (d) => { const href = sanitizeLinkHref(attrOf(d, 'href'), 'document'); return href ? { href, title: (d as HTMLElement).getAttribute('title') || null } : false; },
     }],
     toDOM: (m) => ['a', { href: m.attrs.href, rel: 'noopener noreferrer', ...(m.attrs.title ? { title: m.attrs.title } : {}) }, 0],
   },

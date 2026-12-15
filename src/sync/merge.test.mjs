@@ -23,6 +23,34 @@ test('first sync unions notebook/document UUIDs and ignores timestamp-only diffe
   assert.deepEqual(local.notebooks[0].documents.map(document => document.id), [id(10), id(11)]);
 });
 
+test('document order is merged per notebook and a concurrent reorder keeps the initiating device order', async () => {
+  const base = workspace(book(1, [document(10), document(11), document(12)]), book(2, [document(20), document(21)]));
+  const local = clone(base), remote = clone(base);
+  local.notebooks[0].documents.reverse();
+  remote.notebooks[0].documents.push(remote.notebooks[0].documents.shift());
+  remote.notebooks[1].documents.reverse();
+  find(local, 20).markdown = 'local edit';
+  find(remote, 10).title = 'remote rename';
+  const result = await mergeWorkspaces(base, local, remote);
+  assert.equal(result.conflicts, 0);
+  assert.deepEqual(result.workspace.notebooks.map(b => b.documents.map(d => d.id)), [
+    [id(12), id(11), id(10)], [id(21), id(20)],
+  ]);
+  assert.equal(find(result.workspace, 20).markdown, 'local edit');
+  assert.equal(find(result.workspace, 10).title, 'remote rename');
+  assert.deepEqual((await mergeWorkspaces(base, result.workspace, remote)).workspace, result.workspace);
+});
+
+test('deletion, a move and a new tail item do not mask remote reordering of surviving documents', async () => {
+  const base = workspace(book(1, [document(10), document(11), document(12), document(13)]), book(2, []));
+  const local = workspace(book(1, [document(11), document(13), document(14)]), book(2, [document(12)]));
+  const remote = clone(base);
+  remote.notebooks[0].documents.reverse();
+  const result = await mergeWorkspaces(base, local, remote);
+  assert.equal(result.conflicts, 0);
+  assert.deepEqual(result.workspace, workspace(book(1, [document(13), document(11), document(14)]), book(2, [document(12)])));
+});
+
 test('different documents and independent title/content edits merge without conflicts', async () => {
   const base = workspace(book(1, [document(10), document(11)]));
   const local = clone(base), remote = clone(base);

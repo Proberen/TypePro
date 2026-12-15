@@ -140,8 +140,7 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
   transition: background 0.15s;
 }
 .book-selector:hover { background: var(--hover); }
-.book-selector img { width: 20px; height: 20px; object-fit: contain; border-radius: 5px; }
-.book-selector span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.book-selector .book-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-section {
   display: flex; justify-content: space-between; align-items: center;
   margin: 0 18px 8px; padding: 0 0 8px; border-bottom: 1px solid var(--border);
@@ -156,12 +155,27 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
 }
 .tree-label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; padding: 7px 0; text-align: left; }
 .tree-label svg { color: var(--muted); }
-.tree-label span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; }
+.tree-label .doc-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; }
+.doc-handle { display: flex; flex: none; padding: 8px; margin: -8px; }
+.tree.sortable .doc-handle { touch-action: none; -webkit-touch-callout: none; }
+.tree.sortable .tree-label { cursor: grab; -webkit-user-select: none; }
+.tree-row[data-dragging] { opacity: 0.5; }
+.tree-row[data-dragging] .tree-label { cursor: grabbing; }
+.tree-row[data-drop] { position: relative; }
+.tree-row[data-drop]::before {
+  content: ""; position: absolute; left: 0; right: 0; height: 2px;
+  background: var(--accent); border-radius: 2px; pointer-events: none;
+}
+.tree-row[data-drop="before"]::before { top: 0; }
+.tree-row[data-drop="after"]::before { bottom: 0; }
 .tree-row:hover { background: var(--hover); }
 .tree-row.selected { color: var(--accent-text); background: var(--accent-wash); font-weight: 550; }
 .tree-row.selected svg { color: var(--accent-text); }
 .doc-menu { width: 24px; height: 24px; opacity: 0; }
 .tree-row:hover .doc-menu, .tree-row:focus-within .doc-menu { opacity: 1; }
+@media (hover: none), (max-width: 700px) {
+  .tree-row .doc-menu { opacity: 1; width: 32px; height: 32px; }
+}
 .new-doc { margin: 10px 0; padding: 8px 10px; color: var(--muted); }
 .side-bottom { padding: 10px 12px 14px; border-top: 1px solid var(--border); margin-top: 10px; flex: none; display: flex; flex-direction: column; gap: 2px; }
 .side-bottom button {
@@ -303,7 +317,8 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
   display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;
   border-radius: 7px; font-size: 12.5px; text-align: left; transition: background 0.12s, color 0.12s;
 }
-.context-menu button > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-menu button > span:not(.tp-notebook-cover) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-menu button[aria-current] { color: var(--accent-text); background: var(--accent-wash); }
 .context-menu button:hover { background: var(--accent-wash); color: var(--accent-text); }
 .context-menu kbd { font: 10.5px -apple-system, sans-serif; color: var(--muted); white-space: nowrap; }
 .context-menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 6px; }
@@ -382,7 +397,6 @@ svg { flex-shrink: 0; stroke-width: 1.65; }
 @media (max-width: 700px) {
   :root { --glass-blur: blur(12px) saturate(145%); }
   .tree-row { font-size: 13.5px; min-height: 42px; }
-  .tree-row .doc-menu { opacity: 1; }
   .editor-header { height: 54px; padding: 0 10px; gap: 5px; }
   .theme-top, .breadcrumb .book-crumb, .breadcrumb .sep, .mode-switch-btn span { display: none; }
   .document-tools > .outline-toggle { left: 12px; top: 12px; background: var(--panel); border-color: var(--border); }
